@@ -37,7 +37,7 @@ def _raw(sym: str = "000089", start: str = "2015-01-01") -> Path:
 def _run_as(file_path: str, target: Path) -> str:
     """在伪造 __file__ 的栈帧下调用护栏，返回 '放行' / '拦截'。"""
     src = ("from pathlib import Path as _P\n"
-           "import data.fetchers.fetcher as _f\n"
+           "import jq_framework.data.fetchers.fetcher as _f\n"
            f"_f._assert_raw_write_allowed(_P({str(target)!r}))\n")
     g = {"__file__": file_path, "__name__": "__main__"}
     try:
@@ -99,7 +99,7 @@ def main() -> int:
     try:
         g = {"__file__": f"{ROOT}/signals/probe.py", "__name__": "__main__"}
         exec(compile("from pathlib import Path as _P\n"
-                     "import data.fetchers.fetcher as _f\n"
+                     "import jq_framework.data.fetchers.fetcher as _f\n"
                      f"_f._assert_raw_write_allowed(_P({str(_raw())!r}))\n",
                      f"{ROOT}/signals/probe.py", "exec"), g)
     except RuntimeError as e:

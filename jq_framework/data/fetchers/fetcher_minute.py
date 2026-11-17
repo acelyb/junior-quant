@@ -22,12 +22,14 @@ import pandas as pd
 # 复用 fetcher.py 的底层共享函数（消除重复，优化约束）：
 #   _load_config / _cache_path / _need_refresh / _atomic_write_parquet / DataFetchError
 from .fetcher import (
+    _append_daily_increment,
     DataFetchError,
     _load_config,
     _cache_path,
     _need_refresh,
     _atomic_write_parquet,
 )
+from . import snapshot as _snapshot
 
 
 # 新浪分钟源限流识别：akshare 在新浪返回空/被限流响应时解析失败抛 IndexError
@@ -116,9 +118,8 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
 
     滚动窗口增量策略（区别于日线三段式，新浪分钟源无 start/end 参数）：
     - 有效期内（minute_max_cache_days）：直接读缓存，不碰网络（最快路径）
-    - 过期且有缓存：拉最新 1970 bar 全窗口 → concat[cached, new]
-        → drop_duplicates(subset=["date"], keep="last") → sort → 原子写
-        （keep="last" 让新拉的窗口覆盖旧值，自然刷新 qfq 复权基准）
+    - 过期且有缓存：拉最新 1970 bar 全窗口；重叠 bar 必须逐字段一致，随后只追加
+      缓存最大时间之后的新 bar。重叠值变化直接 fail-loud，避免滚动源静默覆盖历史。
     - 无缓存：拉 1970 bar → 原子写
     无 full_refresh 全量重拉路径（分钟历史就 ~2 月，无"全量"概念；min_full_refresh_days
     设 >1 年实际永不触发）。
@@ -148,13 +149,13 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
                 _last_call[0] = time.monotonic()
         return _fetch_stock_minute_raw(symbol, freq, adjust)
 
-    # read_only：cache-only。命中则读，跳过一切过期/增量/写逻辑；未命中回退拉取
+    # read_only：严格 cache-only。命中则读，跳过一切过期/增量/写逻辑；未命中直接失败，
+    # 不允许在只读回测期间联网或写入分钟缓存。
     if read_only:
         if path.exists():
             return pd.read_parquet(path)
-        df = _fetch_throttled()
-        _atomic_write_parquet(path, df)
-        return df
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
 
     # 1) 快路径：缓存未过期，直接读
     if not _need_refresh(path, max_days):
@@ -167,9 +168,10 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
             new = _fetch_throttled()
             if new is not None and not new.empty:
                 if cached is not None and not cached.empty:
-                    merged = pd.concat([cached, new], ignore_index=True)
-                    merged = merged.drop_duplicates(subset=["date"], keep="last")
-                    merged = merged.sort_values("date").reset_index(drop=True)
+                    merged, reason = _append_daily_increment(cached, new)
+                    if merged is None:
+                        raise DataFetchError(
+                            f"分钟缓存重叠数据变化，拒绝覆盖历史: {path.name} ({reason})")
                 else:
                     merged = new
                 _atomic_write_parquet(path, merged)
@@ -177,6 +179,8 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
             # 新窗口为空（非交易时段等），刷新 mtime 标记本次检查过
             path.touch()
             return cached
+        except DataFetchError:
+            raise
         except Exception:
             # 合并失败回退全量拉取，保证不因增量逻辑中断
             pass

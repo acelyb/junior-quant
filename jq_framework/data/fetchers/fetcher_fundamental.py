@@ -60,14 +60,14 @@ def get_valuation(symbol: str, read_only: bool = False) -> pd.DataFrame:
     返回: DataFrame[date(datetime), market_cap, circ_market_cap, pe_ttm, pe_static, pb, ps]
     缓存: fin_value_em_{sym}.parquet，有效期 fin_cache_days（默认7天）
 
-    read_only: True = cache-only（命中即读、不拉网不写）；未命中回退拉取。见 plans 点3。
+    read_only: True = cache-only（命中即读、不拉网不写）；未命中直接失败。
     """
     cfg = _load_config()
     cache_dir = cfg.get("cache_dir", "data/cache")
     path = _cache_path(cache_dir, f"fin_value_em_{symbol}")
 
     # 严格 cache-only（钉住回测用，QUANT_STRICT_CACHE=1）：命中即读、未命中 fail-loud，
-    # 绝不回退拉网——与 read_only 的"未命中回退拉取"语义不同，见 data/fetchers/snapshot.py
+    # 绝不回退拉网；read_only 同样是严格只读，二者都在缺失时 fail-loud。
     if cfg.get("strict_cache"):
         if not path.exists():
             raise _snapshot.StrictCacheMiss(f"严格缓存模式：快照缺 {path.name}（估值 {symbol}）")
@@ -76,7 +76,8 @@ def get_valuation(symbol: str, read_only: bool = False) -> pd.DataFrame:
     if read_only:
         if path.exists():
             return pd.read_parquet(path)
-        # 未命中回退拉取（预热应已写）
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
     elif not _need_refresh(path, _fin_cache_days()):
         return pd.read_parquet(path)
 
@@ -122,7 +123,7 @@ def get_financial_indicator(symbol: str, read_only: bool = False) -> pd.DataFram
 
     注意：date 用公告日 NOTICE_DATE，绝不用报告期 REPORT_DATE 对齐行情
 
-    read_only: True = cache-only（命中即读、不拉网不写）；未命中回退拉取。见 plans 点3。
+    read_only: True = cache-only（命中即读、不拉网不写）；未命中直接失败。
     """
     cfg = _load_config()
     cache_dir = cfg.get("cache_dir", "data/cache")
@@ -137,7 +138,8 @@ def get_financial_indicator(symbol: str, read_only: bool = False) -> pd.DataFram
     if read_only:
         if path.exists():
             return pd.read_parquet(path)
-        # 未命中回退拉取（预热应已写）
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
     elif not _need_refresh(path, _fin_cache_days()):
         return pd.read_parquet(path)
 

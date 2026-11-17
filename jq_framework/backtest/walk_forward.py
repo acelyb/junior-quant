@@ -41,6 +41,7 @@ from jq_framework.risk.cppi import CPPITimer
 from jq_framework.risk.vol_target import VolTargetTimer
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
+from jq_framework.backtest.execution import execution_returns
 
 # 训练段 IC 计算的并行化：各因子 IC 互相独立，多进程并行（线程因 GIL 在纯 Python
 # 的逐日×逐股循环上不释放，实测反而更慢）。fork 模式下子进程继承父内存，
@@ -1610,6 +1611,10 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
 
             for date in test_dates:
                 day_cost = 0.0
+                # Snapshot positions before open execution.  These positions
+                # carry the close-to-open return even when a stop or rebalance
+                # sells them at today's open.
+                pre_layer_positions = _layer_positions()
                 # (a) 止盈止损 —— 逐层：止出的该层剩余按等权归一（保持层毛敞口=1/n_layers）
                 for ln, st in lstate.items():
                     if not st["holdings"]:
@@ -1681,19 +1686,14 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                         lstate[ln]["holdings"] = temp_hold[ln]
                         lstate[ln]["pending_trade"] = None
                 # (c) 当日收益 + 顶层总仓位缩放（RSRS/CPPI/vol-target，默认全关→恒1.0）
-                port_ret = 0.0
-                for s, w in _layer_positions().items():
-                    df = valid.get(s)
-                    if df is None:
-                        continue
-                    row = df[df["date"] == date]
-                    if not row.empty and len(df[df["date"] <= date]) >= 2:
-                        prev_close = df[df["date"] < date]["close"].iloc[-1]
-                        sym_ret = row["close"].iloc[0] / prev_close - 1
-                        port_ret += w * sym_ret
-                        if attribution:
-                            attribution_log["daily_returns"].append(
-                                {"date": date, "window": wi, "symbol": s, "weight": w, "ret": sym_ret})
+                # 隔夜段属于开盘前仓位，开盘后段属于执行后的仓位。
+                post_layer_positions = _layer_positions()
+                port_ret, _legs = execution_returns(
+                    pre_layer_positions, post_layer_positions, date, valid)
+                if attribution:
+                    for leg in _legs:
+                        attribution_log["daily_returns"].append(
+                            {"window": wi, **leg})
                 _rsrs = market_timer.get_multiplier(date) if market_timer.enabled else 1.0
                 _cppi_w = cppi_timer.update(nav) if cppi_timer.enabled else 1.0
                 _vt_w = vol_target_timer.update(nav) if vol_target_timer.enabled else 1.0
@@ -1785,6 +1785,10 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         w_nav_start = nav
         for date in test_dates:
             day_cost = 0.0
+            # Snapshot positions before open execution.  They earn the
+            # close-to-open return even if a stop or rebalance sells them at
+            # today's open.
+            pre_trade_holdings = {s: dict(info) for s, info in holdings.items()}
             # (a) 止盈止损检查
             if holdings:
                 to_sell = risk.filter_stops(holdings, date, valid)
@@ -1866,23 +1870,13 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                                            "entry_price": op, "entry_date": date}
                 holdings = new_holdings
                 pending_trade = None
-            # (c) 当日收益
-            port_ret = 0.0
-            if holdings:
-                for s, info in holdings.items():
-                    df = valid.get(s)
-                    if df is None:
-                        continue
-                    row = df[df["date"] == date]
-                    if not row.empty and len(df[df["date"] <= date]) >= 2:
-                        prev_close = df[df["date"] < date]["close"].iloc[-1]
-                        sym_ret = row["close"].iloc[0] / prev_close - 1
-                        port_ret += info["weight"] * sym_ret
-                        # 归因 hook B：记录每只持仓股当日收益与权重
-                        if attribution:
-                            attribution_log["daily_returns"].append(
-                                {"date": date, "window": wi, "symbol": s,
-                                 "weight": info["weight"], "ret": sym_ret})
+            # (c) 当日收益：交易前仓位承担隔夜段，交易后仓位承担开盘后段。
+            port_ret, _legs = execution_returns(
+                pre_trade_holdings, holdings, date, valid)
+            if attribution:
+                for leg in _legs:
+                    attribution_log["daily_returns"].append(
+                        {"window": wi, **leg})
             # CPPI 总仓位缩放：用 t-1 收盘 nav 算 t 日仓位系数 w，缩当日组合收益。
             # 在 port_ret 层施加（非权重层）：w 缩总仓位，现金占比 (1-w) 收益为 0，
             # 个股相对权重不变。与 RSRS 的根本差异——CPPI 依赖内生 nav 无法预计算，

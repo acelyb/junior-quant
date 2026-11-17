@@ -25,6 +25,7 @@ from jq_framework.factors.composite import load_factor, composite_score, select_
 from jq_framework.risk.timing import MarketTimer
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
+from jq_framework.backtest.execution import execution_returns
 
 
 def load_config(path: str | None = None, market: str | None = None) -> dict:
@@ -184,6 +185,10 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
 
     for i, date in enumerate(dates):
         day_cost = 0.0
+        # Positions held immediately before the open earn the close-to-open
+        # return.  Keep this snapshot before stop/rebalance execution so an
+        # open sale does not erase its overnight PnL.
+        pre_trade_holdings = {s: dict(info) for s, info in holdings.items()}
 
         # --- (a) 开盘前先检查止盈止损（基于昨日持仓的历史买入价） ---
         # 必须在调仓前检查，否则保留持仓的 entry_price 会被重置成今天开盘价，导致永不触发
@@ -250,17 +255,9 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
             holdings = new_holdings
             pending_trade = None
 
-        # --- (c) 计算当日组合收益（按持仓权重，各股当日收益） ---
-        port_ret = 0.0
-        if holdings:
-            for s, info in holdings.items():
-                df = valid.get(s)
-                if df is None:
-                    continue
-                row = df[df["date"] == date]
-                if not row.empty and len(df[df["date"] <= date]) >= 2:
-                    prev_close = df[df["date"] < date]["close"].iloc[-1]
-                    port_ret += info["weight"] * (row["close"].iloc[0] / prev_close - 1)
+        # --- (c) 计算当日组合收益：隔夜段 + 开盘后段 ---
+        # 新仓位从当日开盘价开始计收益，不能把买入前的隔夜跳空算进去。
+        port_ret, _ = execution_returns(pre_trade_holdings, holdings, date, valid)
 
         nav *= (1 + port_ret) * (1 - day_cost)
         br = bench_ret.get(date, 0.0) if not bench_ret.empty else 0.0

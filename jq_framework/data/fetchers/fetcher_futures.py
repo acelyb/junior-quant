@@ -28,6 +28,7 @@ import pandas as pd
 
 # 复用 fetcher 的缓存/读写/增量基础设施（私有点仅限此类内部，不动其数据接口语义）
 from jq_framework.data.fetchers.fetcher import (
+    _append_daily_increment,
     DataFetchError,
     _atomic_write_parquet,
     _cache_path,
@@ -36,6 +37,7 @@ from jq_framework.data.fetchers.fetcher import (
     _need_refresh,
     _normalize_futures,
 )
+from jq_framework.data.fetchers import snapshot as _snapshot
 # 共享限流/重试原语：M4 carry 批量回填（2018 起 ≈ 3.4 万次逐日调用）靠它防东财限流
 from jq_framework.data.fetchers._ratelimit import Throttle, retry_backoff
 
@@ -98,13 +100,12 @@ def get_futures_contract_daily(symbol: str, start: str | None = None,
     max_days = cfg.get("max_cache_days", 1)
     full_refresh_days = cfg.get("full_refresh_days", 30)
 
-    # read_only：cache-only，未命中回退拉取（唯一写者，原子写防并发）
+    # read_only：严格 cache-only；未命中不联网、不写盘。
     if read_only:
         if path.exists():
             return pd.read_parquet(path)
-        df = _fetch_contract_daily_raw(symbol, start, end)
-        _atomic_write_parquet(path, df)
-        return df
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
 
     # 1) 快路径
     if not _need_refresh(path, max_days):
@@ -120,13 +121,16 @@ def get_futures_contract_daily(symbol: str, start: str | None = None,
                     return cached
                 inc = _fetch_contract_daily_raw(symbol, last_date, end)
                 if inc is not None and not inc.empty:
-                    merged = pd.concat([cached, inc], ignore_index=True)
-                    merged = merged.drop_duplicates(subset=["date"], keep="last")
-                    merged = merged.sort_values("date").reset_index(drop=True)
+                    merged, reason = _append_daily_increment(cached, inc)
+                    if merged is None:
+                        raise DataFetchError(
+                            f"期货合约重叠数据变化，拒绝覆盖历史: {path.name} ({reason})")
                     _atomic_write_parquet(path, merged)
                     return merged
                 path.touch()
                 return cached
+        except DataFetchError:
+            raise
         except Exception:
             pass
 
@@ -481,9 +485,8 @@ def get_roll_yield_series(var: str, start_day: str | None = None,
     if read_only:
         if path.exists():
             return pd.read_parquet(path)
-        fallback = _fetch_roll_yield_series(var, start_day, end_day)
-        _atomic_write_parquet(path, fallback)
-        return fallback
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
 
     # 快路径
     if not _need_refresh(path, max_days):
@@ -566,6 +569,9 @@ def get_roll_yield_bar(var: str, date: str | None = None,
     cfg, path = _contract_cache("rybar", f"{var}_{date or ''}")
     if read_only and path.exists():
         return pd.read_parquet(path)
+    if read_only:
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
     try:
         import akshare as ak
         row = ak.get_roll_yield(date=date or datetime.now().strftime("%Y%m%d"), var=var)
@@ -592,6 +598,9 @@ def get_futures_rules(date: str | None = None, read_only: bool = False) -> dict[
         return {row["variety"]: {"margin_ratio": row["margin_ratio"],
                                  "multiplier": row["multiplier"]}
                 for row in _df.to_dict(orient="records")}
+    if read_only:
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
 
     try:
         import akshare as ak

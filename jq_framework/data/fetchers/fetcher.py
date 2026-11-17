@@ -67,6 +67,56 @@ def _cache_path(cache_dir: str, key: str) -> Path:
     return root / cache_dir / f"{key}.parquet"
 
 
+def _is_raw_stock_cache(path: Path) -> bool:
+    """是否为 A 股未复权日线缓存键（stock_<6位代码>__<start>）。"""
+    name = Path(path).name
+    if not (name.startswith("stock_") and "__" in name):
+        return False
+    symbol = name[len("stock_"):].split("__", 1)[0]
+    return len(symbol) == 6 and symbol.isdigit()
+
+
+def _assert_raw_append_only(path: Path, df: pd.DataFrame) -> None:
+    """保护原始日线：已有日期的值不能被更新、删除或回填到旧日期之前。
+
+    原始行情是 qfq/hfq 的独立基准。数据源若修订历史，直接覆盖会让后续复权
+    重叠校验把数据修订误判成复权重锚，进而污染整条缓存链；宁可 fail-loud，
+    也不静默改写原始历史。
+    """
+    if not _is_raw_stock_cache(path) or not path.exists():
+        return
+    old = pd.read_parquet(path)
+    if old.empty:
+        return
+    if "date" not in old.columns or "date" not in df.columns:
+        raise DataFetchError(f"原始缓存缺少 date 列，拒绝写入: {path.name}")
+    old = old.copy()
+    new = df.copy()
+    old["date"] = pd.to_datetime(old["date"])
+    new["date"] = pd.to_datetime(new["date"])
+    if old["date"].duplicated().any() or new["date"].duplicated().any():
+        raise DataFetchError(f"原始缓存存在重复日期，拒绝写入: {path.name}")
+    old_dates = set(old["date"])
+    new_dates = set(new["date"])
+    if not old_dates.issubset(new_dates):
+        raise DataFetchError(f"原始缓存写入会删除历史日期，拒绝覆盖: {path.name}")
+    old_max = max(old_dates)
+    if any(d < old_max and d not in old_dates for d in new_dates):
+        raise DataFetchError(f"原始缓存写入会回填旧日期，拒绝覆盖: {path.name}")
+    cols = [c for c in old.columns if c != "date"]
+    if not set(cols).issubset(new.columns):
+        raise DataFetchError(f"原始缓存写入会删除历史列，拒绝覆盖: {path.name}")
+    common = sorted(old_dates)
+    old_cmp = old.set_index("date").loc[common, cols].sort_index(axis=1)
+    new_cmp = new.set_index("date").loc[common, cols].sort_index(axis=1)
+    try:
+        pd.testing.assert_frame_equal(old_cmp, new_cmp, check_dtype=False,
+                                      check_exact=False, rtol=1e-12, atol=1e-12)
+    except AssertionError as exc:
+        raise DataFetchError(
+            f"原始缓存已有日期的值发生变化，拒绝覆盖: {path.name}; {exc}") from exc
+
+
 def _need_refresh(path: Path, max_cache_days: int) -> bool:
     """缓存是否过期（age > max_cache_days）。用于快路径判断是否走增量。"""
     if not path.exists():
@@ -103,6 +153,7 @@ def _atomic_write_parquet(path: Path, df: pd.DataFrame) -> None:
     模块（回测/因子/信号/训练）写 adjust="" 键会在此直接抛错，见 _assert_raw_write_allowed。
     """
     _assert_raw_write_allowed(path)
+    _assert_raw_append_only(path, df)
     _snapshot.freeze_barrier(path.parent)
     import tempfile
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -275,6 +326,54 @@ def _normalize_futures(df: pd.DataFrame, date_col: str) -> pd.DataFrame:
     return df
 
 
+def _append_daily_increment(cached: pd.DataFrame,
+                            incoming: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
+    """校验并追加日线增量，返回 ``(merged, reason)``。
+
+    ``merged is None`` 表示不能安全追加，调用方必须走全量重建（qfq）或失败
+    （原始键由 ``_assert_raw_append_only`` 拦截）。已有日期永远保留缓存版本，
+    不使用 ``keep='last'`` 静默覆盖历史。
+    """
+    if cached is None or cached.empty:
+        return incoming.copy(), None
+    if incoming is None or incoming.empty:
+        return cached.copy(), None
+    if "date" not in cached.columns or "date" not in incoming.columns:
+        return None, "缺少 date 列"
+    old = cached.copy()
+    inc = incoming.copy()
+    old["date"] = pd.to_datetime(old["date"])
+    inc["date"] = pd.to_datetime(inc["date"])
+    if old["date"].duplicated().any() or inc["date"].duplicated().any():
+        return None, "增量或缓存存在重复日期"
+    old_dates = set(old["date"])
+    inc_dates = set(inc["date"])
+    common = sorted(old_dates & inc_dates)
+    if not common:
+        return None, "增量与缓存无重叠日期"
+    cols = [c for c in old.columns if c != "date" and c in inc.columns]
+    if set(old.columns) - {"date"} - set(inc.columns):
+        return None, "增量缺少缓存列"
+    if common and cols:
+        old_cmp = old.set_index("date").loc[common, cols].sort_index(axis=1)
+        inc_cmp = inc.set_index("date").loc[common, cols].sort_index(axis=1)
+        try:
+            pd.testing.assert_frame_equal(old_cmp, inc_cmp, check_dtype=False,
+                                          check_exact=False, rtol=1e-12, atol=1e-12)
+        except AssertionError:
+            return None, "重叠日期值发生变化"
+    old_min = min(old_dates)
+    old_max = max(old_dates)
+    if any(d < old_min and d not in old_dates for d in inc_dates):
+        return None, "增量包含缓存起点之前的新日期"
+    tail = inc[inc["date"] > old_max].copy()
+    if tail.empty:
+        return old.sort_values("date").reset_index(drop=True), None
+    merged = pd.concat([old, tail], ignore_index=True)
+    merged = merged.sort_values("date").reset_index(drop=True)
+    return merged, None
+
+
 def _fetch_futures_daily_raw(symbol: str, start: str | None = None,
                              end: str | None = None) -> pd.DataFrame:
     """向 akshare 拉取期货日线（新浪源 futures_zh_daily_sina），返回已 _normalize_futures 的 df。
@@ -391,8 +490,8 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
                 f"检查快照完整性，或去掉 --snapshot / QUANT_STRICT_CACHE 改常规模式）")
         return pd.read_parquet(path)
 
-    # read_only：cache-only。命中则读，跳过一切过期/增量/写逻辑；未命中回退全量拉取
-    # （回退时该 worker 是唯一写者，主进程预热已让多数标的存在，仅预热失败的个别标的会拉）
+    # read_only：严格 cache-only。命中则读，跳过一切过期/增量/写逻辑；未命中直接失败，
+    # 不允许 worker 在只读回测期间联网或写入活动缓存。
     if read_only:
         if path.exists():
             return pd.read_parquet(path)
@@ -420,13 +519,8 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
                 return df[(df["date"] >= pd.Timestamp(start)) &
                           (df["date"] <= pd.Timestamp(end or "2199-12-31"))]
             return pd.DataFrame()
-        # 文件缺失 → 回退拉取。多 worker 可能同时缺同一文件（预热失败的个别标的），
-        # 写用临时文件 + 原子 rename 兜底，防并发写产生半截损坏 parquet（硬约束：线程安全）
-        df = _fetch_stock_daily_raw(symbol, start, end, adjust)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_parquet(path, df)
-        _record_anchor(cache_dir, key)  # 整文件全量写入=一次完整重锚
-        return df
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
 
     # 1) 快路径：缓存未过期，直接读
     if not _need_refresh(path, max_days):
@@ -463,23 +557,13 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
                     inc = None
                 rebase = False
                 if inc is not None and not inc.empty:
-                    ov_dates = sorted(set(cached["date"]) & set(inc["date"]))
-                    if not ov_dates:
-                        # 增量段与缓存零重叠：锚定身份无从校验（源覆盖/端点行为变化），
-                        # 宁全量重锚不可盲拼（2026-10-23 接缝加固）
+                    merged, merge_reason = _append_daily_increment(cached, inc)
+                    if merged is None:
+                        # 重叠历史有任何字段变化、无重叠或出现回填时，不覆盖旧行；
+                        # qfq 走下方全量单锚重建，原始键由 append-only 护栏拒绝污染。
                         rebase = True
-                    else:
-                        c_ref = cached.set_index("date")["close"]
-                        i_ref = inc.set_index("date")["close"]
-                        rel = ((i_ref[ov_dates] - c_ref[ov_dates]).abs()
-                               / c_ref[ov_dates].abs())
-                        if bool((rel > 1e-6).any()):
-                            rebase = True  # 除权/复权基准漂移 → 不拼接，落全量路径
                 if not rebase:
                     if inc is not None and not inc.empty:
-                        merged = pd.concat([cached, inc], ignore_index=True)
-                        merged = merged.drop_duplicates(subset=["date"], keep="last")
-                        merged = merged.sort_values("date").reset_index(drop=True)
                         path.parent.mkdir(parents=True, exist_ok=True)
                         _atomic_write_parquet(path, merged)  # 审计#14：非原子写 → 原子写
                         return merged
@@ -535,13 +619,12 @@ def get_futures_daily(symbol: str, start: str | None = None, end: str | None = N
             raise _snapshot.StrictCacheMiss(f"严格缓存模式：快照缺 {path.name}")
         return pd.read_parquet(path)
 
-    # read_only：cache-only
+    # read_only：严格 cache-only；命中即读，未命中不联网、不写盘。
     if read_only:
         if path.exists():
             return pd.read_parquet(path)
-        df = _fetch_futures_daily_raw(symbol, start, end)
-        _atomic_write_parquet(path, df)
-        return df
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
 
     # 1) 快路径：缓存未过期直读
     if not _need_refresh(path, max_days):
@@ -637,7 +720,7 @@ def get_index_constituents(index_name: str, read_only: bool = False) -> list[str
     index_name: "csi300" / "csi500" / "csi1000" / "csi_all"（= 三者并集 1800 只）
     返回: 6位股票代码列表
 
-    read_only: True = cache-only（命中即读、不拉网不写）；未命中回退拉取。见 plans 点3。
+    read_only: True = cache-only（命中即读、不拉网不写）；未命中直接失败。
     """
     cfg = _load_config()
     cache_dir = cfg.get("cache_dir", "data/cache")
@@ -655,6 +738,8 @@ def get_index_constituents(index_name: str, read_only: bool = False) -> list[str
         if read_only:
             if path.exists():
                 return pd.read_parquet(path)["symbol"].tolist()
+            raise _snapshot.StrictCacheMiss(
+                f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
         elif not _need_refresh(path, max_days):
             return pd.read_parquet(path)["symbol"].tolist()
         seen: list[str] = []
@@ -683,7 +768,8 @@ def get_index_constituents(index_name: str, read_only: bool = False) -> list[str
     if read_only:
         if path.exists():
             return pd.read_parquet(path)["symbol"].tolist()
-        # 未命中回退拉取（预热应已写，仅异常态走到）
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
     elif not _need_refresh(path, max_days):
         return pd.read_parquet(path)["symbol"].tolist()
 
@@ -892,7 +978,7 @@ def get_index_real_daily(index_name: str, start: str = "2015-01-01", end: str | 
     index_name: "csi300"/"csi500"/"csi1000"
     返回: DataFrame[date, open, high, low, close, volume]，升序。
 
-    read_only: True = cache-only（命中即读、不拉网不写）；未命中回退拉取。同 get_stock_daily。
+    read_only: True = cache-only（命中即读、不拉网不写）；未命中直接失败。
     """
     from datetime import datetime as _dt
 
@@ -918,9 +1004,8 @@ def get_index_real_daily(index_name: str, start: str = "2015-01-01", end: str | 
     if read_only:
         if path.exists():
             return pd.read_parquet(path)
-        df = _fetch_index_real_raw(code, start, end)
-        _atomic_write_parquet(path, df)
-        return df
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
 
     # 1) 快路径：缓存未过期直读
     if not _need_refresh(path, max_days):
@@ -938,13 +1023,16 @@ def get_index_real_daily(index_name: str, start: str = "2015-01-01", end: str | 
                 try:
                     new = _fetch_index_real_raw(code, inc_start, end)
                     if new is not None and not new.empty:
-                        merged = pd.concat([cached, new], ignore_index=True)
-                        merged = merged.drop_duplicates(subset=["date"], keep="last")
-                        merged = merged.sort_values("date").reset_index(drop=True)
+                        merged, reason = _append_daily_increment(cached, new)
+                        if merged is None:
+                            raise DataFetchError(
+                                f"指数重叠数据变化，拒绝覆盖历史: {path.name} ({reason})")
                         _atomic_write_parquet(path, merged)
                         return merged
                     path.touch()  # 无新数据，刷新 mtime 标记已检查
                     return cached
+                except DataFetchError:
+                    raise
                 except Exception:
                     path.touch()
                     return cached  # 增量失败回退缓存，不中断回测
@@ -967,7 +1055,7 @@ def get_stock_industry_map(read_only: bool = False) -> dict[str, str]:
     行业归属变化慢，缓存 30 天。
     返回: {symbol(6位): 行业名}，拉取失败的股票不含在内
 
-    read_only: True = cache-only（命中即读、不拉网不写）；未命中回退拉取。见 plans 点3。
+    read_only: True = cache-only（命中即读、不拉网不写）；未命中直接失败。
     """
     cfg = _load_config()
     cache_dir = cfg.get("cache_dir", "data/cache")
@@ -983,6 +1071,9 @@ def get_stock_industry_map(read_only: bool = False) -> dict[str, str]:
         if age <= timedelta(days=30) or read_only:
             df = pd.read_parquet(path)
             return dict(zip(df["symbol"].astype(str).str.zfill(6), df["industry"]))
+    if read_only:
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
 
     import akshare as ak
     industry_map: dict[str, str] = {}
