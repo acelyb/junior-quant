@@ -1939,9 +1939,16 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 else:
                     current = {s: d for s, d in current.items() if s in select_syms}
                 if weighting in ("ml", "ridge"):
+                    _ml_score_cfg = dict(wf_cfg.get("ml", {}) or {})
+                    # 线性路径的 neutralize_size 是显式 opt-in；为兼容既有 A/B
+                    # 脚本，将同名 multifactor 开关传给 ML 后处理，不让 combine
+                    # 或 twolevel 其他配置隐式改变 ML。
+                    if mf.get("neutralize_size", False):
+                        _ml_score_cfg["neutralize_size"] = True
                     out = composite_score_ml(current, directed, ml_model, feature_names,
                                              return_factors_cs=attribution,
-                                             series_caches=series_caches)
+                                             series_caches=series_caches,
+                                             ml_cfg=_ml_score_cfg)
                 else:
                     out = composite_score(current, directed, combine_cfg=combine_cfg,
                                           return_factors_cs=attribution,

@@ -95,7 +95,7 @@ def composite_score_ml(price_dfs: dict[str, pd.DataFrame],
                        feature_names: list[str],
                        return_factors_cs: bool = False,
                        series_caches: dict[str, dict[str, pd.Series]] | None = None,
-                       ml_cfg: dict | None = None,
+    ml_cfg: dict | None = None,
                        ) -> pd.Series | tuple:
     """
     ML（LightGBM）非线性合成打分。
@@ -126,7 +126,24 @@ def composite_score_ml(price_dfs: dict[str, pd.DataFrame],
 
     preds = ml_model.predict(X)
     score = pd.Series(preds, index=syms)
+    # ML 路径默认只消费模型输出；只有显式开启 neutralize_size 才做后处理。
+    # 兼容现有 A/B 脚本在 multifactor.neutralize_size 的开关，同时支持更明确的
+    # walk_forward.ml.postprocess.neutralize_size。combine/twolevel 本身仍不自动生效。
+    post_cfg = (ml_cfg or {}).get("postprocess", {}) or {}
+    neutralize_size = bool((ml_cfg or {}).get("neutralize_size", False)
+                           or post_cfg.get("neutralize_size", False))
+    cs_map = (_build_cs_map(price_dfs, factors, series_caches)
+              if (return_factors_cs or neutralize_size) else {})
+    if neutralize_size:
+        from jq_framework.factors.composite import _neutralize_size
+        size_series = [cs for (factor, _), cs in zip(factors,
+                       [cs_map.get(getattr(f, "name", ""), pd.Series(dtype=float))
+                        for f, _ in factors])
+                       if (getattr(factor, "family", None) or getattr(factor, "name", "")) == "size"
+                       and not cs.empty]
+        if size_series:
+            size_cs = pd.concat(size_series, axis=1).mean(axis=1, skipna=True)
+            score = _neutralize_size(score, size_cs)
     if return_factors_cs:
-        cs_map = _build_cs_map(price_dfs, factors, series_caches)
         return score, cs_map
     return score
