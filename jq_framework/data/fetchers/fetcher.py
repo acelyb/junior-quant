@@ -299,12 +299,13 @@ def _bridge_adjusted_increment(cached: pd.DataFrame,
                                min_overlap: int = 5,
                                tolerance: float = 1e-4
                                ) -> tuple[pd.DataFrame | None, dict | None]:
-    """把新复权片段桥接到旧 qfq/hfq 坐标后追加。
+    """把旧复权历史桥接到新 qfq/hfq 数据源坐标后追加。
 
     数据源可能无法再返回很久以前的行情，或因最新除权导致历史复权基准整体变化。
-    当重叠区的 ``old_close/new_close`` 是稳定乘数时，只缩放 incoming 的 OHLC，
-    保留 cached 全部旧行，再由 ``_append_daily_increment`` 负责只追加新日期。
-    原始未复权数据不允许进入此路径；比例不稳定或无重叠时返回 None，禁止猜测。
+    当重叠区的 ``old_close/new_close`` 是稳定乘数时，只缩放 cached 旧历史的 OHLC，
+    让最新数据源的复权坐标成为当前坐标，再由 ``_append_daily_increment`` 负责只追加
+    incoming 的新日期。原始未复权数据不允许进入此路径；比例不稳定或无重叠时返回 None，
+    禁止猜测。
     """
     if adjust not in ("qfq", "hfq") or cached is None or cached.empty \
             or incoming is None or incoming.empty:
@@ -333,22 +334,24 @@ def _bridge_adjusted_increment(cached: pd.DataFrame,
     if float(rel_err.max()) > tolerance:
         return None, None
 
-    scaled = inc.copy()
-    price_cols = [c for c in ("open", "high", "low", "close") if c in scaled.columns]
+    # old/new = bridge，故把旧历史乘以 1/bridge 转到最新数据源坐标。
+    scaled_old = old.copy()
+    price_cols = [c for c in ("open", "high", "low", "close") if c in scaled_old.columns]
     for col in price_cols:
-        scaled[col] = pd.to_numeric(scaled[col], errors="coerce") * bridge
-    merged, reason = _append_daily_increment(old, scaled)
+        scaled_old[col] = pd.to_numeric(scaled_old[col], errors="coerce") / bridge
+    merged, reason = _append_daily_increment(scaled_old, inc)
     if merged is None:
         return None, None
     meta = {
         "adjust": adjust,
-        "bridge": bridge,
+        "bridge_old_over_new": bridge,
+        "old_to_source_scale": 1.0 / bridge,
         "overlap_start": str(common[0].date()),
         "overlap_end": str(common[-1].date()),
         "overlap_n": int(valid.sum()),
         "max_relative_error": float(rel_err.max()),
-        "method": "stable_overlap_ratio",
-        "reason": "source_adjustment_anchor_changed_or_history_unavailable",
+        "method": "stable_overlap_ratio_old_to_latest_source",
+        "reason": "latest_source_coordinate_is_authoritative",
     }
     return merged, meta
 

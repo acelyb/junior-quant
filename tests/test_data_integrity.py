@@ -61,11 +61,12 @@ class DataIntegrityTests(unittest.TestCase):
         ])
         merged, meta = _bridge_adjusted_increment(cached, incoming, "qfq")
         self.assertIsNotNone(meta)
-        self.assertAlmostEqual(meta["bridge"], 2.0)
+        self.assertAlmostEqual(meta["bridge_old_over_new"], 2.0)
+        self.assertAlmostEqual(meta["old_to_source_scale"], 0.5)
         self.assertEqual(len(merged), 7)
-        self.assertEqual(float(merged.iloc[-1]["close"]), 16.0)
-        # Old rows remain on the old coordinate.
-        self.assertEqual(float(merged.iloc[0]["close"]), 10.0)
+        self.assertEqual(float(merged.iloc[-1]["close"]), 8.0)
+        # Old rows are converted once to the latest source coordinate.
+        self.assertEqual(float(merged.iloc[0]["close"]), 5.0)
 
     def test_adjusted_increment_rejects_unstable_anchor(self):
         cached = _frame([

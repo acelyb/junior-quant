@@ -122,8 +122,9 @@ inc_resp[0] = mk(slice(3, 15), mult=1.02)    # 重叠日 close 差 2% > 1e-6
 df = fetcher.get_stock_daily(SYM, start=START)
 assert START not in calls and calls, "稳定整体比例应桥接，不应盲目全量重拉"
 assert len(df) == 15
-assert abs(float(df["close"].iloc[-1]) - 11.4) < 1e-8, "桥接后新段应回到旧价格坐标"
-print("  [smoke] 重叠稳定比例桥接 OK（旧行不覆盖）")
+assert abs(float(df["close"].iloc[-1]) - 11.628) < 1e-8, "新段应保持最新数据源坐标"
+assert abs(float(df["close"].iloc[0]) - 10.2) < 1e-8, "旧历史应转换到最新坐标"
+print("  [smoke] 重叠稳定比例桥接 OK（采用最新坐标，旧行不丢失）")
 
 # ---- 4b. 重叠比例不稳定 → 拒绝桥接并全量重锚 ----
 reset()
