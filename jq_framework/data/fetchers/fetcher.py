@@ -171,6 +171,7 @@ def _atomic_write_parquet(path: Path, df: pd.DataFrame) -> None:
 
 
 _REANCHOR_FILE = ".reanchor_times.json"
+_BRIDGE_FILE = ".adjustment_bridges.json"
 
 # 原始（未复权）行情写入护栏（2026-10-29）：adjust="" 的缓存键（stock_{sym}__{start}）
 # 是全部复权数据的对照基准，也是"原始数据只读"这一长期约定的落点。它一旦被非数据层
@@ -290,6 +291,92 @@ def _anchor_fresh(cache_dir: str, key: str, cfg: dict) -> bool:
         return True
     t = _load_anchor_times(cache_dir).get(key)
     return t is not None and (time.time() - float(t)) < days * 86400.0
+
+
+def _bridge_adjusted_increment(cached: pd.DataFrame,
+                               incoming: pd.DataFrame,
+                               adjust: str,
+                               min_overlap: int = 5,
+                               tolerance: float = 1e-4
+                               ) -> tuple[pd.DataFrame | None, dict | None]:
+    """把新复权片段桥接到旧 qfq/hfq 坐标后追加。
+
+    数据源可能无法再返回很久以前的行情，或因最新除权导致历史复权基准整体变化。
+    当重叠区的 ``old_close/new_close`` 是稳定乘数时，只缩放 incoming 的 OHLC，
+    保留 cached 全部旧行，再由 ``_append_daily_increment`` 负责只追加新日期。
+    原始未复权数据不允许进入此路径；比例不稳定或无重叠时返回 None，禁止猜测。
+    """
+    if adjust not in ("qfq", "hfq") or cached is None or cached.empty \
+            or incoming is None or incoming.empty:
+        return None, None
+    if "date" not in cached.columns or "date" not in incoming.columns \
+            or "close" not in cached.columns or "close" not in incoming.columns:
+        return None, None
+    old = cached.copy()
+    inc = incoming.copy()
+    old["date"] = pd.to_datetime(old["date"])
+    inc["date"] = pd.to_datetime(inc["date"])
+    common = sorted(set(old["date"]) & set(inc["date"]))
+    if len(common) < min_overlap:
+        return None, None
+    old_close = pd.to_numeric(old.set_index("date").loc[common, "close"], errors="coerce")
+    new_close = pd.to_numeric(inc.set_index("date").loc[common, "close"], errors="coerce")
+    valid = old_close.notna() & new_close.notna() & (old_close.abs() > 1e-12) \
+        & (new_close.abs() > 1e-12)
+    if int(valid.sum()) < min_overlap:
+        return None, None
+    ratios = (old_close[valid] / new_close[valid]).astype(float)
+    bridge = float(ratios.median())
+    if not pd.notna(bridge) or bridge <= 0:
+        return None, None
+    rel_err = (ratios / bridge - 1.0).abs()
+    if float(rel_err.max()) > tolerance:
+        return None, None
+
+    scaled = inc.copy()
+    price_cols = [c for c in ("open", "high", "low", "close") if c in scaled.columns]
+    for col in price_cols:
+        scaled[col] = pd.to_numeric(scaled[col], errors="coerce") * bridge
+    merged, reason = _append_daily_increment(old, scaled)
+    if merged is None:
+        return None, None
+    meta = {
+        "adjust": adjust,
+        "bridge": bridge,
+        "overlap_start": str(common[0].date()),
+        "overlap_end": str(common[-1].date()),
+        "overlap_n": int(valid.sum()),
+        "max_relative_error": float(rel_err.max()),
+        "method": "stable_overlap_ratio",
+        "reason": "source_adjustment_anchor_changed_or_history_unavailable",
+    }
+    return merged, meta
+
+
+def _record_bridge(cache_dir: str, key: str, meta: dict) -> None:
+    """记录桥接参数；元数据失败不影响行情文件，但会打印警告。"""
+    root = Path(__file__).resolve().parents[3]
+    path = root / cache_dir / _BRIDGE_FILE
+    try:
+        records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if not isinstance(records, dict):
+            records = {}
+        records[key] = {**meta, "recorded_at": datetime.now().isoformat()}
+        import tempfile
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(records, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except Exception as exc:
+        print(f"[WARN] 复权桥接元数据写入失败 {key}: {exc}", flush=True)
 
 
 def _normalize(df: pd.DataFrame, date_col: str) -> pd.DataFrame:
@@ -556,16 +643,24 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
                         raise
                     inc = None
                 rebase = False
+                bridge_meta = None
                 if inc is not None and not inc.empty:
                     merged, merge_reason = _append_daily_increment(cached, inc)
                     if merged is None:
-                        # 重叠历史有任何字段变化、无重叠或出现回填时，不覆盖旧行；
-                        # qfq 走下方全量单锚重建，原始键由 append-only 护栏拒绝污染。
-                        rebase = True
+                        # 老历史可能已无法从源端重拉；若是稳定的 qfq/hfq 整体锚变化，
+                        # 先把新片段桥接到旧坐标，再追加。比例不稳定时才进入全量路径。
+                        merged, bridge_meta = _bridge_adjusted_increment(
+                            cached, inc, adjust)
+                        if merged is None:
+                            # 重叠历史有任何非稳定变化、无重叠或出现回填时，不覆盖旧行；
+                            # qfq 走下方覆盖检查，原始键由 append-only 护栏拒绝污染。
+                            rebase = True
                 if not rebase:
                     if inc is not None and not inc.empty:
                         path.parent.mkdir(parents=True, exist_ok=True)
                         _atomic_write_parquet(path, merged)  # 审计#14：非原子写 → 原子写
+                        if bridge_meta is not None:
+                            _record_bridge(cache_dir, key, bridge_meta)
                         return merged
                     # 增量拉取为空（如周末/节假日/停牌），刷新 mtime 标记本次检查过
                     path.touch()
@@ -578,9 +673,22 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
     # 3) 全量路径：无缓存 / 已超 full_refresh_days / 增量失败兜底 / 检出复权基准漂移 /
     #    重锚超期（2026-10-23 接缝加固）。全量=单源单锚整段一致，天然无接缝。
     df = _fetch_stock_daily_raw(symbol, start, end, adjust)
+    bridge_meta = None
+    if path.exists():
+        cached = pd.read_parquet(path)
+        merged, _reason = _append_daily_increment(cached, df)
+        if merged is None:
+            merged, bridge_meta = _bridge_adjusted_increment(cached, df, adjust)
+        if merged is None:
+            raise DataFetchError(
+                f"{adjust or 'raw'} 全量结果无法安全接入既有缓存 {path.name}："
+                "历史覆盖不足或复权比例不稳定；请提供原始价/除权因子或新缓存目录")
+        df = merged
     path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_parquet(path, df)  # 审计#14：全仓日线路径统一原子写，防半截 parquet
     _record_anchor(cache_dir, key)   # 全量重锚完成时刻（供 _anchor_fresh 周期性强制）
+    if bridge_meta is not None:
+        _record_bridge(cache_dir, key, bridge_meta)
     return df
 
 

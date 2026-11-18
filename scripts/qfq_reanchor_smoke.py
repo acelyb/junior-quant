@@ -114,15 +114,28 @@ assert len(df) == 15, "增量合并应补齐到 15 行"
 assert fetcher._load_anchor_times(_TMP)[KEY] == ts_before, "增量合并不得重置重锚时钟"
 print("  [smoke] 正常增量合并 OK（标记时钟不动）")
 
-# ---- 4. 重叠漂移 → 全量重锚 ----
+# ---- 4. 重叠整体比例漂移 → 桥接后追加，不覆盖旧行 ----
 reset()
 fetcher._record_anchor(_TMP, KEY)
 seed_cache(slice(0, 10))
 inc_resp[0] = mk(slice(3, 15), mult=1.02)    # 重叠日 close 差 2% > 1e-6
 df = fetcher.get_stock_daily(SYM, start=START)
-assert START in calls, "重叠漂移必须落全量"
+assert START not in calls and calls, "稳定整体比例应桥接，不应盲目全量重拉"
 assert len(df) == 15
-print("  [smoke] 重叠漂移守卫 OK（既有行为保持）")
+assert abs(float(df["close"].iloc[-1]) - 11.4) < 1e-8, "桥接后新段应回到旧价格坐标"
+print("  [smoke] 重叠稳定比例桥接 OK（旧行不覆盖）")
+
+# ---- 4b. 重叠比例不稳定 → 拒绝桥接并全量重锚 ----
+reset()
+fetcher._record_anchor(_TMP, KEY)
+seed_cache(slice(0, 10))
+bad = mk(slice(3, 15), mult=1.02)
+bad.loc[bad.index[2], "close"] *= 1.01
+inc_resp[0] = bad
+df = fetcher.get_stock_daily(SYM, start=START)
+assert START in calls, "比例不稳定必须落全量"
+assert len(df) == 15
+print("  [smoke] 重叠不稳定比例拒绝桥接 OK")
 
 # ---- 5. 重锚超期 → 直接全量，不尝试增量 ----
 reset(mark_anchor=8 * 86400)                 # 标记 8 天前（内容仍新）

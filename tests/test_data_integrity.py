@@ -10,6 +10,7 @@ from jq_framework.data.fetchers.fetcher import (
     DataFetchError,
     _append_daily_increment,
     _assert_raw_append_only,
+    _bridge_adjusted_increment,
 )
 from jq_framework.data.fetchers.snapshot import StrictCacheMiss
 
@@ -45,6 +46,42 @@ class DataIntegrityTests(unittest.TestCase):
         merged, reason = _append_daily_increment(cached, disjoint)
         self.assertIsNone(merged)
         self.assertIn("无重叠", reason)
+
+    def test_adjusted_increment_bridges_stable_anchor_change(self):
+        cached = _frame([
+            ("2026-01-01", 10, 10), ("2026-01-02", 11, 11),
+            ("2026-01-03", 12, 12), ("2026-01-04", 13, 13),
+            ("2026-01-05", 14, 14), ("2026-01-06", 15, 15),
+        ])
+        incoming = _frame([
+            ("2026-01-02", 5.5, 5.5), ("2026-01-03", 6, 6),
+            ("2026-01-04", 6.5, 6.5), ("2026-01-05", 7, 7),
+            ("2026-01-06", 7.5, 7.5),
+            ("2026-01-07", 8, 8),
+        ])
+        merged, meta = _bridge_adjusted_increment(cached, incoming, "qfq")
+        self.assertIsNotNone(meta)
+        self.assertAlmostEqual(meta["bridge"], 2.0)
+        self.assertEqual(len(merged), 7)
+        self.assertEqual(float(merged.iloc[-1]["close"]), 16.0)
+        # Old rows remain on the old coordinate.
+        self.assertEqual(float(merged.iloc[0]["close"]), 10.0)
+
+    def test_adjusted_increment_rejects_unstable_anchor(self):
+        cached = _frame([
+            ("2026-01-01", 10, 10), ("2026-01-02", 11, 11),
+            ("2026-01-03", 12, 12), ("2026-01-04", 13, 13),
+            ("2026-01-05", 14, 14), ("2026-01-06", 15, 15),
+        ])
+        incoming = _frame([
+            ("2026-01-02", 5.5, 5.5), ("2026-01-03", 6, 6),
+            ("2026-01-04", 6.5, 6.5), ("2026-01-05", 8, 8),
+            ("2026-01-06", 7.5, 7.5),
+            ("2026-01-07", 8, 8),
+        ])
+        merged, meta = _bridge_adjusted_increment(cached, incoming, "qfq")
+        self.assertIsNone(merged)
+        self.assertIsNone(meta)
 
     def test_raw_cache_rejects_historical_mutation(self):
         cached = _frame([("2026-01-01", 10, 10), ("2026-01-02", 11, 11)])
