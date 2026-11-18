@@ -33,6 +33,7 @@ from jq_framework.data.fetchers.fetcher import (get_index_constituents, get_batc
 from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
 from jq_framework.factors.composite import load_factor, composite_score, select_portfolio, compute_turnover
 from jq_framework.factors.composite_ml import composite_score_ml
+from jq_framework.factors.ml_diagnostics import summarize_ml_exposure
 from jq_framework.factors.ic import calc_factor_ic, ic_summary, _future_return
 from jq_framework.backtest.direction import DirectionPolicy, resolve_policy
 from jq_framework.risk.manager import RiskManager
@@ -1455,7 +1456,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     amp_backfilled = 0   # 振幅过滤兜底补回数（诊断）
     direction_log = []  # 记录每窗口各因子方向，供分析
     # 归因原料（attribution=True 时填充）：每日各持仓股收益 + 每个调仓日各因子截面打分
-    attribution_log = {"daily_returns": [], "selection_scores": []}
+    attribution_log = {"daily_returns": [], "selection_scores": [], "ml_exposure": []}
 
     def get_open(sym, date):
         df = valid.get(sym)
@@ -1951,6 +1952,13 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                     score = out
                     cs_map = {}
                 new_syms = select_portfolio(score, top_n, list(holdings.keys()), buffer)
+                if attribution and weighting == "ml":
+                    # 诊断只读模型输入和选股结果，不改变 ML 分数、排序或成交路径。
+                    exposure = summarize_ml_exposure(
+                        score, cs_map, directed, new_syms,
+                        previous=list(holdings.keys()), top_n=top_n, buffer=buffer)
+                    exposure.update({"date": date, "window": wi})
+                    attribution_log["ml_exposure"].append(exposure)
                 # 执行层过滤：链式 volume_surge → open_strength（T 日收盘信号 → T+1 开盘成交）。
                 # 只改 pending_trade 不改 new_syms：归因 hook A（下方）用 new_syms 记录各因子
                 # 对"次日将持仓"股票的截面打分，保持归因记录纯选股层，执行层增益单独看计数器。
