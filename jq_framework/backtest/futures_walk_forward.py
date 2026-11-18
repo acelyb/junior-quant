@@ -423,6 +423,12 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
     risk_budget = risk.max_leverage if risk.max_leverage else 1.0
 
     nav = 1.0
+    # gross 口径 challenger：未经过 vol-target 的原始目标权重收益序列。
+    # 默认 actual 时不维护，保持生产路径零额外开销。
+    gross_mode = bool(getattr(risk, "enabled", False)
+                      and getattr(risk, "vol_nav_source", "actual") == "gross")
+    gross_nav = 1.0
+    prev_gross_w: dict[str, float] = {}
     nav_series, port_ret_series = [], []
     # 逐品种累计贡献（result["attribution"]）。原命名 attribution 会遮蔽同名布尔参数
     # （第四步测试抓出：遮蔽后 `if attribution:` 恒真，--attribution 开关失效——
@@ -514,7 +520,9 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
                 else:
                     factor_w_abs = {k: budget / n_vars for k in data}
             prev_weights_for_cost = dict(prev_exec_w)
-            w_s, margin_total = risk.apply(weights, margin_ratios, nav_t=nav)
+            w_s, margin_total = risk.apply(
+                weights, margin_ratios, nav_t=nav,
+                gross_nav_t=(gross_nav if gross_mode else None))
             for k in list(prev_weights_for_cost.keys()):
                 if k not in w_s:
                     prev_weights_for_cost[k] = 0.0
@@ -523,11 +531,13 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
             turnover = sum(abs(w_s.get(k, 0.0) - prev_exec_w.get(k, 0.0)) for k in allk) / 2.0
         else:
             w_s = dict(prev_exec_w)
+            weights = dict(prev_gross_w) if gross_mode else {}
             margin_total = sum(abs(v) * margin_ratios.get(k, 0.0) for k, v in w_s.items())
             cost = 0.0
             turnover = 0.0
         days_since_rebal += 1
         port_ret = 0.0
+        gross_ret = 0.0
         for var in data:
             r = roi[var].get(dt)
             if r is None or not np.isfinite(r) or np.isnan(r):
@@ -537,15 +547,21 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
                 r = 0.0
             wv = w_s.get(var, 0.0)
             port_ret += wv * r
+            if gross_mode:
+                gross_ret += weights.get(var, 0.0) * r
             var_attr[var].append(wv * r)
             weights_log[var].append(wv)
         nav = nav * (1 + port_ret) * (1 - cost)
+        if gross_mode:
+            gross_nav *= (1 + gross_ret)
         nav_series.append({"date": dt, "nav": nav})
         port_ret_series.append(port_ret)
         turnover_series.append({"date": dt, "turnover": turnover})
         cost_series.append({"date": dt, "cost": cost})
         margin_series.append({"date": dt, "margin": margin_total})
         prev_exec_w = dict(w_s)
+        if gross_mode:
+            prev_gross_w = dict(weights)
         if attribution:
             for var, sc in factor_scores.items():
                 r = roi[var].get(dt)

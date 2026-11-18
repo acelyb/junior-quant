@@ -54,6 +54,11 @@ class FuturesRiskManager:
         self.window = int(vt_cfg.get("window", 60))
         self.w_max = float(vt_cfg.get("w_max", 1.0))
         self.w_min = float(vt_cfg.get("w_min", 0.20))
+        # 波动估计输入：actual=实际缩放后 NAV（生产默认）；gross=未经过
+        # vol-target 的原始目标权重收益（仅用于同快照 A/B）。
+        self.vol_nav_source = str(vt_cfg.get("nav_source", "actual"))
+        if self.vol_nav_source not in ("actual", "gross"):
+            raise ValueError("vol_target.nav_source 须为 actual/gross")
         # 回撤降杠杆（DD 协议，强化计划第五步；enabled=false → no-op 零回归）：
         # 组合净值自高水位回撤超过阈值 → 全权重按档缩放；回补至回撤 < dd_exit
         # 才恢复。两种形态（mode）：
@@ -178,14 +183,19 @@ class FuturesRiskManager:
     # ---------- 主入口 ----------
 
     def apply(self, weights: dict[str, float], margin_ratios: dict[str, float],
-              nav_t: float | None = None) -> tuple[dict[str, float], float]:
+              nav_t: float | None = None,
+              gross_nav_t: float | None = None) -> tuple[dict[str, float], float]:
         """逐日风控主流程：vol-target → 杠杆上限 → 单品种保证金 → 保证金预算 → 核算。
 
         返回 (w_scaled, margin_total)。margin_total = Σ|w|·margin_ratio_i，
         第 4 步后必然 ≤ margin_budget（若有预算）。
         """
-        # 1) 波动率目标：先缩总仓位（组合级，最高优先）
-        w_scale = self._vol_target_scale(nav_t)
+        # 1) 波动率目标：先缩总仓位（组合级，最高优先）。gross 口径由调用方
+        # 维护未经过 vol-target 的 NAV；缺失时 fail-safe 回到 actual 输入。
+        vol_nav = gross_nav_t if self.vol_nav_source == "gross" else nav_t
+        if self.vol_nav_source == "gross" and gross_nav_t is None:
+            vol_nav = nav_t
+        w_scale = self._vol_target_scale(vol_nav)
         # 1b) 回撤降杠杆（第五步 DD 协议）：组合级乘子，与 vol-target 独立叠加
         #     （两个乘子可交换，均作用于全权重；disabled → 恒 1.0 零回归）
         dd_scale = self._drawdown_scale(nav_t)
@@ -208,6 +218,7 @@ class FuturesRiskManager:
             "max_single_margin": self.max_single_margin,
             "margin_budget": self.margin_budget,
             "vol_enabled": self.enabled,
+            "vol_nav_source": self.vol_nav_source if self.enabled else None,
             "sigma_target": self.sigma_target if self.enabled else None,
             "dd_enabled": self.dd_enabled,
             "dd_mode": self.dd_mode,
