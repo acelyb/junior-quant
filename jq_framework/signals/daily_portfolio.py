@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -29,6 +30,8 @@ import yaml
 from jq_framework.data.fetchers.fetcher import get_index_constituents, get_batch_daily
 from jq_framework.factors.composite import composite_score, select_portfolio
 from jq_framework.factors.composite_ml import composite_score_ml
+from jq_framework.backtest.limits import is_tradeable
+from jq_framework.risk.manager import RiskManager
 from jq_framework.signals.ml_model_store import (
     resolve_serving_universe, build_production_factors, load_model_artifact,
     serving_train_start,
@@ -41,18 +44,103 @@ def load_config(path: str | None = None, market: str | None = None) -> dict:
     return _framework_load(path, market)
 
 
+def _risk_manager(cfg: dict) -> RiskManager:
+    """Build the same stock risk manager used by the backtest execution path."""
+    r = cfg.get("multifactor", {}).get("risk", {}) or {}
+    return RiskManager(
+        stop_loss=r.get("stop_loss", 0.10),
+        take_profit=r.get("take_profit", 0.30),
+        target_vol=r.get("target_vol", 0.15),
+        lookback=int(r.get("lookback", 20) or 20),
+        max_leverage=float(r.get("max_leverage", 1.5) or 1.5),
+        stop_loss_mode=r.get("stop_loss_mode", "fixed"),
+        stop_vol_k=float(r.get("stop_vol_k", 1.0) or 1.0),
+        stop_vol_min_days=int(r.get("stop_vol_min_days", 10) or 10),
+        trail_pct=r.get("trail_pct"),
+        trail_activate=r.get("trail_activate"),
+        sl_trail_pct=r.get("sl_trail_pct"),
+        sl_trail_activate=r.get("sl_trail_activate"),
+    )
+
+
+def _position_status(symbol: str, df: pd.DataFrame, position: dict | None,
+                    risk: RiskManager) -> dict:
+    """Return an end-of-day, execution-aware status for one existing position.
+
+    The signal is generated after the close, while the backtest checks stops at
+    the next open.  A triggered status therefore means "review at next open";
+    it never claims that a sell has already executed.
+    """
+    last = df.iloc[-1] if df is not None and not df.empty else None
+    out = {"symbol": symbol, "status": "cannot_compute", "action": "hold",
+           "as_of": str(last["date"]) if last is not None else None,
+           "entry_price": None, "entry_date": None, "last_close": None,
+           "pnl": None, "reason": None, "stop_threshold": None,
+           "take_profit": risk.take_profit, "data_status": "ok" if last is not None else "missing"}
+    if last is None:
+        return out
+    out["last_close"] = float(last["close"])
+    pos = position or {}
+    entry = pos.get("entry_price")
+    entry_date = pos.get("entry_date")
+    if entry is None or float(entry) <= 0:
+        out["data_status"] = "missing_entry_price"
+        return out
+    entry = float(entry)
+    out["entry_price"] = entry
+    out["entry_date"] = str(entry_date) if entry_date is not None else None
+    out["pnl"] = out["last_close"] / entry - 1.0
+    try:
+        vol = risk._rolling_vol(df, last["date"]) if risk.stop_loss_mode == "vol" else None
+        hold_days = risk._hold_days(df, last["date"], entry_date) if risk.stop_loss_mode == "vol" else 1
+        out["stop_threshold"] = risk._stop_threshold(vol, hold_days)
+        reason = risk._decide_exit(df, last["date"], out["last_close"], entry, entry_date)
+    except Exception as exc:
+        out["data_status"] = f"calculation_error:{exc}"
+        return out
+    out["reason"] = reason
+    out["status"] = "triggered" if reason else "monitor"
+    out["action"] = "review_next_open" if reason else "hold"
+    return out
+
+
+def _signal_weights(target: list[str], price_dfs: dict[str, pd.DataFrame],
+                    risk: RiskManager, as_of) -> dict[str, float]:
+    """Match backtest's relative individual-vol weighting, normalized to 1.0.
+
+    This intentionally does not apply portfolio target-vol, market timing, or
+    minute filters.  Those are reported as uncomputed by the caller.
+    """
+    if not target:
+        return {}
+    mults = {}
+    for sym in target:
+        try:
+            mults[sym] = risk.vol_weight_multiplier(sym, as_of, price_dfs)
+        except Exception:
+            mults[sym] = 1.0
+    total = sum(v for v in mults.values() if v > 0) or float(len(target))
+    return {s: float(max(mults.get(s, 1.0), 0.0) / total) for s in target}
+
+
 def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
                         verbose: bool = True, weighting: str | None = None,
-                        read_only: bool = False) -> dict:
+                        read_only: bool = False,
+                        positions: dict[str, dict] | None = None) -> dict:
     """
     计算今日目标持仓。
 
     prev_holdings: 当前持仓（用于换手控制和"新增/剔除"对比）。无则视为新建仓。
+    positions: 可选的当前持仓状态，形如
+        {"000001": {"entry_price": 10.0, "entry_date": "2026-01-02"}}。
+        提供后会按回测 RiskManager 输出已持仓的止损/止盈状态；缺少入场价时
+        明确标记 cannot_compute，不会猜测。
     weighting: 合成方式覆盖（None=用 config walk_forward.weighting）。
     read_only: True=数据获取走 cache-only（缺数据直接失败，不拉网不写盘）——
         烟测/复现用；日常运行缺省 False（增量更新缓存）。
     返回: {target, score, new, removed, kept, ref_prices, weighting, universe,
-           model_meta?, stale_days?, limit_up}
+           model_meta?, stale_days?, limit_up, position_status, weights,
+           executable_weights, tradability, weight_status}
         ref_prices: {symbol: {date, close, open}} 最新交易日参考价。close 作"建议买入
             参考价"（实盘入场价=T+1 开盘价，信号产生时 T 日收盘尚无次日 open，故以 T 日
             收盘近似）；open 一并带出供后续"已持仓止盈止损基准"扩展用，当前报告未展示。
@@ -138,8 +226,50 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
                 if chg >= thr:
                     limit_up.add(s)
 
+    as_of = max((pd.Timestamp(df["date"].iloc[-1]) for df in price_dfs.values()),
+                default=None)
+    risk = _risk_manager(cfg)
+    positions = positions or {}
+    position_status = {
+        s: _position_status(s, price_dfs.get(s), positions.get(s), risk)
+        for s in sorted(set(prev_holdings or []) | set(positions))
+    }
+    desired_weights = _signal_weights(target, price_dfs, risk, as_of) if as_of is not None else {}
+    # 最新交易日的涨停只能证明该日开盘不可买，不能证明下一日一定不可买。
+    # 因此 executable_weights 只对已知的 T 日锁死情况置零，其余仍标记为待确认。
+    executable_weights = {
+        s: (0.0 if s in limit_up else w) for s, w in desired_weights.items()
+    }
+    tradability = {}
+    for s in sorted(set(target) | set(prev_holdings or []) | set(positions)):
+        df = price_dfs.get(s)
+        if df is None or df.empty:
+            tradability[s] = {"buy_asof_latest_open": "cannot_compute",
+                              "sell_asof_latest_open": "cannot_compute",
+                              "next_open": "unknown_until_open"}
+            continue
+        symbol_as_of = pd.Timestamp(df["date"].iloc[-1])
+        tradability[s] = {
+            "as_of": str(symbol_as_of),
+            "buy_asof_latest_open": "blocked_limit_up" if s in limit_up else "passed_latest_open",
+            "next_open": "unknown_until_open",
+            "sell_asof_latest_open": (
+                "passed_latest_open" if is_tradeable(s, symbol_as_of, price_dfs, "sell")
+                else "blocked_limit_down"
+            ),
+        }
+
     result.update({"target": target, "score": score, "new": new, "removed": removed,
-                   "kept": kept, "ref_prices": ref_prices, "limit_up": limit_up})
+                   "kept": kept, "ref_prices": ref_prices, "limit_up": limit_up,
+                   "position_status": position_status, "weights": desired_weights,
+                   "executable_weights": executable_weights, "tradability": tradability,
+                   "weight_status": {
+                       "basis": "individual_vol_normalized",
+                       "portfolio_target_vol": "not_computed",
+                       "market_timing": "not_computed",
+                       "minute_filters": "not_computed",
+                       "next_open": "unknown_until_open",
+                   }})
     return result
 
 
@@ -175,11 +305,12 @@ def format_report(result: dict, universe: str,
 
     lines.append(f"\n目标持仓 {len(result['target'])} 只:")
     score = result["score"]
+    weights = result.get("weights", {})
     # 按打分排序展示
     ranked = score.reindex(result["target"]).sort_values(ascending=False)
     for i, sym in enumerate(ranked.index, 1):
         s = ranked[sym]
-        lines.append(f"  {i:3d}. {sym}  得分 {s:+.3f}")
+        lines.append(f"  {i:3d}. {sym}  得分 {s:+.3f}  建议权重 {weights.get(sym, 0.0):.2%}")
 
     lines.append(f"\n新增买入 ({len(result['new'])} 只):")
     # 价格标注：T 日收盘产生信号，实盘 T+1 开盘成交。信号时刻无次日开盘价，
@@ -216,6 +347,20 @@ def format_report(result: dict, universe: str,
                      f"开盘涨停拒买），次日集合竞价按开盘价可成交性自行确认")
 
     lines.append(f"\n继续持有 ({len(result['kept'])} 只)")
+    status = result.get("position_status", {})
+    if status:
+        lines.append("\n已持仓风控状态（收盘复核，触发仅表示次日开盘需复核）:")
+        for s, st in status.items():
+            reason = st.get("reason") or "-"
+            pnl = st.get("pnl")
+            pnl_txt = f"{pnl:+.2%}" if isinstance(pnl, (int, float)) else "—"
+            lines.append(f"  {s}  状态={st.get('status')}  浮盈亏={pnl_txt}"
+                         f"  原因={reason}  动作={st.get('action')}")
+    ws = result.get("weight_status")
+    if ws:
+        lines.append("\n权重与可交易性边界:")
+        lines.append(f"  权重基础={ws['basis']}；组合目标波动={ws['portfolio_target_vol']}；"
+                     f"分钟过滤={ws['minute_filters']}；次日开盘={ws['next_open']}")
     lines.append("=" * 55)
     return "\n".join(lines)
 
@@ -229,14 +374,22 @@ def main():
                         help="合成方式覆盖（缺省用 config walk_forward.weighting）")
     parser.add_argument("--read-only", action="store_true",
                         help="cache-only（缺数据直接失败，不拉网；烟测/复现用）")
+    parser.add_argument("--positions-json", default=None,
+                        help="当前持仓状态 JSON，如 '{\"000001\":{\"entry_price\":10}}'；"
+                             "缺少入场价时止损状态标为 cannot_compute")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
     # 审计低危（2026-09-24 修）：strip 空格——"000009, 000021" 里第二个带前导空格，
     # 原实现永不匹配真实持仓（被当新增 + 真实持仓被误列"建议卖出"）
     prev = [s.strip() for s in args.holdings.split(",")] if args.holdings else None
+    positions = json.loads(args.positions_json) if args.positions_json else None
+    if positions is not None and not isinstance(positions, dict):
+        raise SystemExit("--positions-json 必须是 symbol -> position 对象")
+    if prev is None and positions:
+        prev = list(positions)
     result = run_daily_portfolio(cfg, prev_holdings=prev, weighting=args.weighting,
-                                 read_only=args.read_only)
+                                 read_only=args.read_only, positions=positions)
     report = format_report(result, result["universe"],
                            cfg["multifactor"].get("risk"))
 
