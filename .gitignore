@@ -18,6 +18,9 @@ data/cache_cgo/*
 data/cache_etf/*
 data/cache_min/*
 data/cache_consensus/*
+# 只读成分快照历史（由 scripts/fetch_constituent_snapshots.py 追加生成，不入库）
+data/constituent_snapshots/*
+!data/constituent_snapshots/.gitkeep
 # P1-4 数据快照代际（硬链接整树，动辄数万文件）
 data/snapshots/
 fundflow_offline/data_fundflow/*
