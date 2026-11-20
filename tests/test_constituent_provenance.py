@@ -1,0 +1,47 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+import pandas as pd
+
+from jq_framework.data.fetchers.fetcher import describe_index_constituents
+
+
+class ConstituentProvenanceTest(unittest.TestCase):
+    def test_static_cache_is_marked_non_point_in_time(self):
+        with tempfile.TemporaryDirectory() as td:
+            pd.DataFrame({"symbol": ["000001", "000002"]}).to_parquet(
+                Path(td) / "const_csi500.parquet", index=False)
+            old = os.environ.get("QUANT_CACHE_DIR")
+            os.environ["QUANT_CACHE_DIR"] = td
+            try:
+                meta = describe_index_constituents("csi500", ["000001", "000002"])
+            finally:
+                if old is None:
+                    os.environ.pop("QUANT_CACHE_DIR", None)
+                else:
+                    os.environ["QUANT_CACHE_DIR"] = old
+        self.assertFalse(meta["point_in_time"])
+        self.assertEqual(meta["source"], "latest_constituent_snapshot")
+        self.assertEqual(meta["n_symbols"], 2)
+
+    def test_effective_date_column_is_detected(self):
+        with tempfile.TemporaryDirectory() as td:
+            pd.DataFrame({"symbol": ["000001"], "effective_date": ["2020-01-01"]}).to_parquet(
+                Path(td) / "const_csi500.parquet", index=False)
+            old = os.environ.get("QUANT_CACHE_DIR")
+            os.environ["QUANT_CACHE_DIR"] = td
+            try:
+                meta = describe_index_constituents("csi500", ["000001"])
+            finally:
+                if old is None:
+                    os.environ.pop("QUANT_CACHE_DIR", None)
+                else:
+                    os.environ["QUANT_CACHE_DIR"] = old
+        self.assertTrue(meta["point_in_time"])
+        self.assertEqual(meta["effective_date_column"], "effective_date")
+
+
+if __name__ == "__main__":
+    unittest.main()

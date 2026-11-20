@@ -905,6 +905,51 @@ def get_index_constituents(index_name: str, read_only: bool = False) -> list[str
     return symbols
 
 
+def describe_index_constituents(index_name: str, symbols: list[str] | None = None) -> dict:
+    """Describe the temporal provenance of an index constituent cache.
+
+    The current AkShare endpoint and cache schema contain a plain ``symbol``
+    column only; they do not contain effective dates.  Returning this fact as
+    metadata makes the survivor-bias boundary visible in reports without
+    pretending that today's list is point-in-time historical membership.
+    This helper is read-only and never fetches or writes data.
+    """
+    cfg = _load_config()
+    cache_dir = Path(cfg.get("cache_dir", "data/cache"))
+    if index_name in COMPOSITE_UNIVERSES:
+        parts = [describe_index_constituents(sub) for sub in COMPOSITE_UNIVERSES[index_name]]
+        n = len(set(symbols or [])) if symbols is not None else sum(p["n_symbols"] for p in parts)
+        return {
+            "index": index_name,
+            "source": "latest_constituent_snapshot_union",
+            "point_in_time": False,
+            "effective_date_column": None,
+            "n_symbols": n,
+            "components": parts,
+        }
+    path = _cache_path(str(cache_dir), f"const_{index_name}")
+    n = len(symbols) if symbols is not None else None
+    has_date = False
+    date_col = None
+    if path.exists():
+        try:
+            cols = pd.read_parquet(path, columns=None).columns
+            date_col = "date" if "date" in cols else ("effective_date" if "effective_date" in cols else None)
+            has_date = date_col is not None
+            if n is None:
+                n = len(pd.read_parquet(path, columns=["symbol"]))
+        except Exception:
+            pass
+    return {
+        "index": index_name,
+        "source": "point_in_time" if has_date else "latest_constituent_snapshot",
+        "point_in_time": bool(has_date),
+        "effective_date_column": date_col,
+        "n_symbols": int(n or 0),
+        "cache_path": str(path),
+    }
+
+
 def _migrate_legacy_cache(cache_dir: str, symbol: str, adjust: str, start: str) -> None:
     """旧缓存键带 end 日期（stock_{sym}_{adj}_{start}_{end}），新键不带 end。
     若新键缺失但存在旧键文件，把最近一个旧文件重命名过来，避免重复全量拉取。"""

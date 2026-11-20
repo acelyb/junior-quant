@@ -28,8 +28,9 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from jq_framework.data.fetchers.fetcher import (get_index_constituents, get_batch_daily, get_index_daily,
-                          get_stock_industry_map, get_index_real_daily)
+from jq_framework.data.fetchers.fetcher import (get_index_constituents, describe_index_constituents,
+                          get_batch_daily, get_index_daily, get_stock_industry_map,
+                          get_index_real_daily)
 from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
 from jq_framework.factors.composite import load_factor, composite_score, select_portfolio, compute_turnover
 from jq_framework.factors.composite_ml import composite_score_ml
@@ -1042,6 +1043,11 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     syms = get_index_constituents(universe, read_only=read_only)
     bench_name = mf.get("benchmark", "csi300")
     bench_syms = get_index_constituents(bench_name, read_only=read_only)
+    universe_metadata = {
+        "selection": describe_index_constituents(universe, syms),
+        "benchmark": describe_index_constituents(bench_name, bench_syms),
+        "warning": "当前成分缓存无生效日期时，历史窗口使用最新成分回填；不得视为 point-in-time 成分。",
+    }
 
     # ML/ridge 宽训练池隔离：weighting∈{ml,ridge} 且配置 ml_train_universe 时，训练从更广的
     # 可投资池取样本（如 csi300∪500∪1000≈1800 只），但选股仍在 universe（csi1000）内——
@@ -2043,6 +2049,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     result["amp_backfilled"] = amp_backfilled
     result["n_windows"] = len(windows)
     result["window_reports"] = window_reports
+    result["universe_metadata"] = universe_metadata
     result["direction_log"] = direction_log
     if attribution:
         result["attribution_log"] = attribution_log
