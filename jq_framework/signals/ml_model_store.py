@@ -90,22 +90,20 @@ def _serving_benchmark(cfg: dict, universe: str) -> str:
     return cfg["multifactor"].get("benchmark", "csi300")
 
 
-def _factor_spec_list(cfg: dict) -> list[dict]:
-    """因子装配契约（有序）：生产 factors + ml.augmented_factors 展开。
+def _production_factor_specs(cfg: dict) -> list[dict]:
+    """返回生产因子实例规格，保留 family/layer 等运行时元数据。
 
-    与 walk_forward.py L666-692 逐字同源（含 aug 展开序——ML 特征列序由它决定，
-    顺序不同=契约破坏）。只做 spec 展开不实例化、不拉数据，供契约比对复用。
-    返回 [{"module","class","params"}]（params 已含 aug 的 feature 键）。
+    ``_factor_spec_list`` 是 artifact 契约的窄投影，只保留会影响 ML 特征列的
+    字段。生产实例不能使用该投影：静态 twolevel 合成需要 ``family``，分层路径
+    需要 ``layer``。此前复用窄投影会把每个因子误装成独立族，造成信号与回测
+    排序断层。
     """
     mf = cfg["multifactor"]
     wf_cfg = mf.get("walk_forward", {})
-    weighting = wf_cfg.get("weighting", "static")
-    specs = [{"module": spec["module"], "class": spec["class"],
-              "params": spec.get("params", {}), "weight": spec.get("weight", 1.0)}
-             for spec in mf["factors"].values()]
+    specs = [dict(spec) for spec in mf["factors"].values()]
     ml_cfg = wf_cfg.get("ml", {}) or {}
     aug = ml_cfg.get("augmented_factors") or {}
-    if weighting == "ml" and aug:
+    if wf_cfg.get("weighting", "static") == "ml" and aug:
         aug_specs = aug if isinstance(aug, dict) else {"alpha158": {"module": "factors.alpha158"}}
         for base, spec in aug_specs.items():
             spec = spec if isinstance(spec, dict) else {}
@@ -116,8 +114,21 @@ def _factor_spec_list(cfg: dict) -> list[dict]:
             for fn in feats:
                 specs.append({"module": module, "class": spec.get("class", "Alpha158Factor"),
                               "params": {**(spec.get("params", {})), "feature": fn},
-                              "weight": spec.get("weight", 1.0)})
+                              "weight": spec.get("weight", 1.0),
+                              **({k: spec[k] for k in ("family", "layer") if k in spec})})
     return specs
+
+
+def _factor_spec_list(cfg: dict) -> list[dict]:
+    """因子装配契约（有序）：生产 factors + ml.augmented_factors 展开。
+
+    与 walk_forward.py L666-692 逐字同源（含 aug 展开序——ML 特征列序由它决定，
+    顺序不同=契约破坏）。只做 spec 展开不实例化、不拉数据，供契约比对复用。
+    返回 [{"module","class","params"}]（params 已含 aug 的 feature 键）。
+    """
+    return [{"module": spec["module"], "class": spec["class"],
+             "params": spec.get("params", {}), "weight": spec.get("weight", 1.0)}
+            for spec in _production_factor_specs(cfg)]
 
 
 def _canonical(specs: list[dict]) -> list[str]:
@@ -139,7 +150,7 @@ def build_production_factors(cfg: dict, syms: list[str] | None = None,
     """
     mf = cfg["multifactor"]
     factors = [(load_factor(spec), spec.get("weight", 1.0))
-               for spec in _factor_spec_list(cfg)]
+               for spec in _production_factor_specs(cfg)]
 
     # 行业中性化注入（镜像 L694-706）
     if mf.get("industry_neutral", False):

@@ -109,14 +109,18 @@ def _signal_weights(target: list[str], price_dfs: dict[str, pd.DataFrame],
     """Match backtest's relative individual-vol weighting, normalized to 1.0.
 
     This intentionally does not apply portfolio target-vol, market timing, or
-    minute filters.  Those are reported as uncomputed by the caller.
+    minute filters.  Those are reported as uncomputed by the caller.  The
+    signal is generated after T close, so the next-open execution weight may
+    use T's close return; pass the next calendar day to the strict ``< date``
+    RiskManager API to include the as-of row without using any future row.
     """
     if not target:
         return {}
     mults = {}
+    weight_date = pd.Timestamp(as_of) + pd.Timedelta(days=1)
     for sym in target:
         try:
-            mults[sym] = risk.vol_weight_multiplier(sym, as_of, price_dfs)
+            mults[sym] = risk.vol_weight_multiplier(sym, weight_date, price_dfs)
         except Exception:
             mults[sym] = 1.0
     total = sum(v for v in mults.values() if v > 0) or float(len(target))
@@ -127,7 +131,9 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
                         verbose: bool = True, weighting: str | None = None,
                         read_only: bool = False,
                         positions: dict[str, dict] | None = None,
-                        as_of: str | pd.Timestamp | None = None) -> dict:
+                        as_of: str | pd.Timestamp | None = None,
+                        data_start: str | pd.Timestamp | None = None,
+                        factor_weights: dict[str, float] | None = None) -> dict:
     """
     计算今日目标持仓。
 
@@ -141,6 +147,10 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
         烟测/复现用；日常运行缺省 False（增量更新缓存）。
     as_of: 可选历史回放截止日。传入后所有行情先截断到 ``date <= as_of``，
         使信号只使用当日收盘前可见的数据；缺省使用各标的缓存最新日期。
+    data_start: 可选行情缓存起点。生产缺省使用 ``ml_serving.train_start``；
+        历史对账应显式传入与回测窗口相同的 fetch 起点，避免不同缓存键造成缺票。
+    factor_weights: 可选的已训练因子权重覆盖，仅供历史对账复现某个回测窗口；
+        缺省使用配置权重，不改变生产信号路径。
     返回: {target, score, new, removed, kept, ref_prices, weighting, universe,
            model_meta?, stale_days?, limit_up, position_status, weights,
            executable_weights, tradability, weight_status}
@@ -159,7 +169,8 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
     # 起点必须与训练器逐字相同（serving_train_start）：缓存键含起点，起点不同即读到
     # 另一份刷新节奏独立的文件，信号会在无告警的情况下陈旧（2026-10-29 修：原实现
     # 走默认 2020-01-01，读到停在 10-09 的旧键，而生产键已到 10-28）。
-    price_dfs = get_batch_daily(syms, start=serving_train_start(cfg),
+    fetch_start = data_start or serving_train_start(cfg)
+    price_dfs = get_batch_daily(syms, start=str(fetch_start),
                                 progress=verbose, read_only=read_only)
     price_dfs = {s: d for s, d in price_dfs.items() if d is not None and not d.empty}
     if as_of is not None:
@@ -175,7 +186,8 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
                                        verbose=verbose, read_only=read_only)
 
     result = {"weighting": weighting, "universe": universe,
-              "as_of": str(pd.Timestamp(as_of).date()) if as_of is not None else None}
+              "as_of": str(pd.Timestamp(as_of).date()) if as_of is not None else None,
+              "data_start": str(fetch_start)}
     if weighting == "ml":
         # ML 分支：加载持久化 artifact（契约校验 + 新鲜度红线均 fail-loud，见 ml_model_store）
         dates = sorted(set().union(*[set(df["date"]) for df in price_dfs.values()]))
@@ -187,7 +199,12 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
     else:
         # 两层合成配置（None/flat=逐字复现旧 flat 逻辑；twolevel=族内正交+族间风险预算）
         combine_cfg = {k: mf.get(k) for k in ("combine", "families", "orthogonalize")}
-        score = composite_score(price_dfs, factors, combine_cfg=combine_cfg)
+        score_factors = factors
+        if factor_weights is not None:
+            score_factors = [(factor, float(factor_weights[factor.name]))
+                             for factor, _ in factors
+                             if factor.name in factor_weights and float(factor_weights[factor.name]) != 0.0]
+        score = composite_score(price_dfs, score_factors, combine_cfg=combine_cfg)
 
     # 选股：top_n + 换手缓冲。top_n 优先取 ml_serving.top_n（生产信号口径，与 config
     # 全局 select.top_n 的回测基线值解耦）；buffer 分池解析（镜像回测 buffer_by_universe
@@ -390,6 +407,8 @@ def main():
                              "缺少入场价时止损状态标为 cannot_compute")
     parser.add_argument("--as-of", default=None,
                         help="历史回放截止日 YYYY-MM-DD；只使用该日及之前的行情")
+    parser.add_argument("--data-start", default=None,
+                        help="历史回放行情缓存起点；应与回测窗口 fetch 起点一致")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -403,7 +422,7 @@ def main():
         prev = list(positions)
     result = run_daily_portfolio(cfg, prev_holdings=prev, weighting=args.weighting,
                                  read_only=args.read_only, positions=positions,
-                                 as_of=args.as_of)
+                                 as_of=args.as_of, data_start=args.data_start)
     report = format_report(result, result["universe"],
                            cfg["multifactor"].get("risk"))
 

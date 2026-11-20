@@ -1777,7 +1777,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                                     continue
                                 attribution_log["selection_scores"].append(
                                     {"date": date, "window": wi, "factor": factor.name,
-                                     "weight": w, "selected_scores": cs.reindex(new_syms).to_dict()})
+                                     "weight": w, "selected_scores": cs.reindex(new_syms).to_dict(),
+                                     "previous": list(st["holdings"].keys()),
+                                     "selected": list(new_syms)})
                     else:
                         st["pending_trade"] = None
                         st["days_since_rebal"] += 1
@@ -2022,7 +2024,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                             continue
                         attribution_log["selection_scores"].append(
                             {"date": date, "window": wi, "factor": factor.name,
-                             "weight": w, "selected_scores": cs.reindex(new_syms).to_dict()})
+                             "weight": w, "selected_scores": cs.reindex(new_syms).to_dict(),
+                             "previous": list(holdings.keys()),
+                             "selected": list(new_syms)})
             else:
                 pending_trade = None  # 非调仓日不换仓，保持现持仓
                 days_since_rebal += 1
