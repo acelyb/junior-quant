@@ -126,7 +126,8 @@ def _signal_weights(target: list[str], price_dfs: dict[str, pd.DataFrame],
 def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
                         verbose: bool = True, weighting: str | None = None,
                         read_only: bool = False,
-                        positions: dict[str, dict] | None = None) -> dict:
+                        positions: dict[str, dict] | None = None,
+                        as_of: str | pd.Timestamp | None = None) -> dict:
     """
     计算今日目标持仓。
 
@@ -138,6 +139,8 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
     weighting: 合成方式覆盖（None=用 config walk_forward.weighting）。
     read_only: True=数据获取走 cache-only（缺数据直接失败，不拉网不写盘）——
         烟测/复现用；日常运行缺省 False（增量更新缓存）。
+    as_of: 可选历史回放截止日。传入后所有行情先截断到 ``date <= as_of``，
+        使信号只使用当日收盘前可见的数据；缺省使用各标的缓存最新日期。
     返回: {target, score, new, removed, kept, ref_prices, weighting, universe,
            model_meta?, stale_days?, limit_up, position_status, weights,
            executable_weights, tradability, weight_status}
@@ -159,12 +162,20 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
     price_dfs = get_batch_daily(syms, start=serving_train_start(cfg),
                                 progress=verbose, read_only=read_only)
     price_dfs = {s: d for s, d in price_dfs.items() if d is not None and not d.empty}
+    if as_of is not None:
+        cutoff = pd.Timestamp(as_of)
+        price_dfs = {
+            s: d.loc[pd.to_datetime(d["date"]) <= cutoff].copy()
+            for s, d in price_dfs.items()
+        }
+        price_dfs = {s: d for s, d in price_dfs.items() if not d.empty}
 
     # 因子装配：与回测同源（load → aug[ml] → 行业中性化 → 基本面注入），两分支共用
     factors = build_production_factors(cfg, syms=list(price_dfs.keys()),
                                        verbose=verbose, read_only=read_only)
 
-    result = {"weighting": weighting, "universe": universe}
+    result = {"weighting": weighting, "universe": universe,
+              "as_of": str(pd.Timestamp(as_of).date()) if as_of is not None else None}
     if weighting == "ml":
         # ML 分支：加载持久化 artifact（契约校验 + 新鲜度红线均 fail-loud，见 ml_model_store）
         dates = sorted(set().union(*[set(df["date"]) for df in price_dfs.values()]))
@@ -377,6 +388,8 @@ def main():
     parser.add_argument("--positions-json", default=None,
                         help="当前持仓状态 JSON，如 '{\"000001\":{\"entry_price\":10}}'；"
                              "缺少入场价时止损状态标为 cannot_compute")
+    parser.add_argument("--as-of", default=None,
+                        help="历史回放截止日 YYYY-MM-DD；只使用该日及之前的行情")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -389,7 +402,8 @@ def main():
     if prev is None and positions:
         prev = list(positions)
     result = run_daily_portfolio(cfg, prev_holdings=prev, weighting=args.weighting,
-                                 read_only=args.read_only, positions=positions)
+                                 read_only=args.read_only, positions=positions,
+                                 as_of=args.as_of)
     report = format_report(result, result["universe"],
                            cfg["multifactor"].get("risk"))
 
