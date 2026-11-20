@@ -38,6 +38,28 @@ class DailyPortfolioContractTest(unittest.TestCase):
         self.assertAlmostEqual(sum(weights.values()), 1.0)
         self.assertEqual(set(weights), {"000001", "000002"})
 
+    def test_vol_weights_include_asof_close_for_next_open(self):
+        dates = pd.date_range("2026-01-01", periods=5, freq="D")
+        dfs = {
+            "000001": pd.DataFrame({"date": dates, "open": [10] * 5,
+                                    "close": [10, 10, 10, 10, 20]}),
+            "000002": pd.DataFrame({"date": dates, "open": [10] * 5,
+                                    "close": [10, 10, 10, 10, 10]}),
+        }
+        risk = RiskManager(target_vol=0.15, lookback=2, max_leverage=10)
+        as_of = dates[-1]
+        actual = _signal_weights(list(dfs), dfs, risk, as_of)
+        cutoff = as_of + pd.Timedelta(days=1)
+        mults = {s: risk.vol_weight_multiplier(s, cutoff, dfs) for s in dfs}
+        total = sum(mults.values())
+        expected = {s: mults[s] / total for s in dfs}
+        self.assertEqual(actual, expected)
+        self.assertNotEqual(actual, {
+            s: risk.vol_weight_multiplier(s, as_of, dfs)
+            / sum(risk.vol_weight_multiplier(x, as_of, dfs) for x in dfs)
+            for s in dfs
+        })
+
 
 if __name__ == "__main__":
     unittest.main()
