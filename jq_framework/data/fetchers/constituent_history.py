@@ -75,6 +75,43 @@ def write_snapshot(df: pd.DataFrame, output_dir: str | Path = "data/constituent_
     return path
 
 
+def load_snapshot_as_of(index_name: str, as_of: str | date,
+                        output_dir: str | Path = "data/constituent_snapshots"
+                        ) -> tuple[pd.DataFrame, Path]:
+    """Load the latest immutable snapshot whose snapshot date is <= ``as_of``.
+
+    The current AKShare endpoint only provides one snapshot per request, so this
+    helper deliberately reads the append-only history directory and never falls
+    back to the latest snapshot when it would be in the future.  A missing
+    historical snapshot fails loudly; callers must decide whether to skip the
+    point-in-time experiment or acquire more history.
+    """
+    if index_name not in CSI_INDEX_CODES:
+        raise ValueError(f"不支持的中证指数: {index_name}，可选 {sorted(CSI_INDEX_CODES)}")
+    cutoff = pd.Timestamp(as_of).date()
+    root = Path(output_dir) / index_name
+    candidates: list[tuple[date, Path]] = []
+    for path in sorted(root.glob(f"{index_name}_*.parquet")):
+        try:
+            dates = pd.read_parquet(path, columns=["snapshot_date"])["snapshot_date"]
+            parsed = pd.to_datetime(dates, errors="coerce").dt.date
+        except Exception as exc:
+            raise ValueError(f"无法读取成分快照 {path}: {exc}") from exc
+        if parsed.isna().any() or parsed.nunique() != 1:
+            raise ValueError(f"成分快照日期非法或不唯一: {path}")
+        snap_date = parsed.iloc[0]
+        if snap_date <= cutoff:
+            candidates.append((snap_date, path))
+    if not candidates:
+        raise FileNotFoundError(
+            f"{index_name} 在 {cutoff} 之前没有可用成分快照: {root}")
+    _, selected = max(candidates, key=lambda item: (item[0], str(item[1])))
+    out = pd.read_parquet(selected)
+    if out.empty or out["symbol"].duplicated().any():
+        raise ValueError(f"成分快照为空或代码重复: {selected}")
+    return out, selected
+
+
 def fetch_and_store(index_name: str,
                     output_dir: str | Path = "data/constituent_snapshots") -> tuple[pd.DataFrame, Path]:
     """Fetch one CSI current snapshot through AKShare and store it append-only."""

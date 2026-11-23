@@ -5,7 +5,11 @@ from tempfile import TemporaryDirectory
 
 import pandas as pd
 
-from jq_framework.data.fetchers.constituent_history import normalize_snapshot, write_snapshot
+from jq_framework.data.fetchers.constituent_history import (
+    load_snapshot_as_of,
+    normalize_snapshot,
+    write_snapshot,
+)
 
 
 class ConstituentHistoryTest(unittest.TestCase):
@@ -33,6 +37,21 @@ class ConstituentHistoryTest(unittest.TestCase):
             self.assertEqual(len(list(Path(td, "csi1000").glob("*.parquet"))), 1)
             with self.assertRaises(FileExistsError):
                 write_snapshot(out, td)
+
+    def test_load_snapshot_as_of_never_uses_future_file(self):
+        with TemporaryDirectory() as td:
+            for snap_date, retrieved in (("2026-01-15", "2026-01-16"),
+                                          ("2026-06-15", "2026-06-16")):
+                raw = self._raw().assign(日期=snap_date)
+                out = normalize_snapshot(raw, "csi1000",
+                                         pd.Timestamp(retrieved).to_pydatetime())
+                write_snapshot(out, td)
+
+            selected, path = load_snapshot_as_of("csi1000", "2026-03-01", td)
+            self.assertIn("20260115", path.name)
+            self.assertEqual(str(selected["snapshot_date"].iloc[0]), "2026-01-15")
+            with self.assertRaises(FileNotFoundError):
+                load_snapshot_as_of("csi1000", "2025-12-31", td)
 
 
 if __name__ == "__main__":
