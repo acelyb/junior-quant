@@ -232,12 +232,15 @@ def save_model_artifact(model, feature_names: list[str], meta: dict,
 
 
 def load_model_artifact(cfg: dict, available_dates=None,
-                        models_dir: str | None = None) -> tuple:
+                        models_dir: str | None = None,
+                        as_of: str | pd.Timestamp | None = None) -> tuple:
     """加载最新 artifact 并做 fail-loud 契约校验。返回 (model, feature_names, meta)。
 
     cfg: 当前 config（用于因子装配契约比对；horizon/models_dir/max_age_days 读 ml_serving 块）。
     available_dates: 信号日可用的交易日序列（价格数据日期并集）。给定时校验新鲜度：
         距 data_end 的交易日数 > max_age_days → SystemExit（fail-loud，拒出旧信号）。
+    as_of: 显式历史回放日，日历新鲜度相对此日计算；拒绝未来模型和未来行情。
+        不自动挑选旧模型，调用方须提供对应历史 artifact 目录。
     """
     import lightgbm as lgb
 
@@ -251,6 +254,10 @@ def load_model_artifact(cfg: dict, available_dates=None,
               f"先跑 python scripts/train_ml_daily.py 训练落盘，weighting=ml 的每日信号"
               f"不接受无模型静默降级。")
     meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+    if as_of is not None and pd.Timestamp(meta["data_end"]) > pd.Timestamp(as_of):
+        _fail(f"历史回放拒绝未来模型：训练末日 {meta['data_end']} 晚于回放日 {as_of}")
+    # 历史回放先做日期红线，再加载 LightGBM 文件，避免把明显非法的未来模型
+    # 读入内存；生产路径（as_of=None）保持原加载顺序。
     if meta.get("ensemble"):
         # 多种子集成 artifact（P1-2）：重组为 _SeedEnsemble，predict=成员均值。
         from jq_framework.backtest.walk_forward import _SeedEnsemble
@@ -271,7 +278,11 @@ def load_model_artifact(cfg: dict, available_dates=None,
     # 契约校验 2：新鲜度（距训练数据末的交易日数）
     if available_dates is not None:
         dates = sorted(pd.Timestamp(x) for x in available_dates)
+        if as_of is not None and not dates:
+            _fail("历史回放无可用行情日期")
         if dates:
+            if as_of is not None and dates[-1] > pd.Timestamp(as_of):
+                _fail("历史回放拒绝截止日之后的行情")
             max_age = int(ms.get("max_age_days", 25))
             data_end = pd.Timestamp(meta["data_end"])
             stale = sum(1 for x in dates if x > data_end)
@@ -299,7 +310,9 @@ def load_model_artifact(cfg: dict, available_dates=None,
             # "行情与模型彼此是否对齐"，两者一起陈旧时同时失效（cache-only 运行或
             # 刷新整体失败）。阈值 20 个日历日：春节/国庆最长休市约 10 天，留一倍余量，
             # 只在真正长时间停跑时触发。
-            all_lag = (pd.Timestamp.now().normalize() - dates[-1]).days
+            reference_date = (pd.Timestamp(as_of).normalize() if as_of is not None
+                              else pd.Timestamp.now().normalize())
+            all_lag = (reference_date - dates[-1]).days
             if all_lag > int(ms.get("max_stale_calendar_days", 20)):
                 _fail(f"行情与模型同时陈旧：最新行情 {dates[-1].date()} 距今 "
                       f"{all_lag} 个日历日。刷新链路大概率整体失效（网络/缓存目录不可写/"

@@ -1004,7 +1004,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                      collect_exit_events: bool = False,
                      skip_missing: bool = False,
                      valid_min: dict[str, pd.DataFrame] | None = None,
-                     persist_nav: str | os.PathLike | None = None) -> dict:
+                     persist_nav: str | os.PathLike | None = None,
+                     model_callback=None) -> dict:
     """
     运行滚动样本外回测。
 
@@ -1025,6 +1026,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         （列: date/nav/bench_nav，升序）。用于回撤控制叠加层（CPPI/vol-target）实验——
         需要主策略真实 nav 序列做底，在它之上仿真叠加层而非重跑回测。默认 None=不落盘，
         行为与改动前逐字一致，所有现有调用零影响。
+    model_callback: 可选审计回调，ML 窗口训练后以 window/model/feature_names/train_end
+        关键字调用。调用方可逐窗落盘，不在结果中累积模型；缺省 None 无额外开销。
     valid_min: 分钟级数据 {symbol: df}，供执行层 open_strength 过滤用。
         None=不启用第二因子过滤（默认，保回归门逐字一致）。
         仅当调用方确认 intraday_filter.enabled 且 open_strength.enabled 时传入；
@@ -1489,6 +1492,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             ml_model, feature_names, _ml_diag = _trainer(train_dfs, factors, horizon, ml_cfg,
                                                          series_caches=ml_train_caches,
                                                          pool_selector=pool_selector)
+            if model_callback is not None and weighting == "ml" and ml_model is not None:
+                model_callback(window=wi, model=ml_model,
+                               feature_names=list(feature_names), train_end=train_end)
             # ML/ridge 模式：directed 退化为纯因子列表（weight 不参与打分，仅供归因 hook 遍历 factor.name）
             directed = list(factors)
             # 模型档诊断日志（direction_log 的 sign/ic_mean/t/icir 在 ML/ridge 模式无意义，记 importance 代替）。

@@ -191,8 +191,13 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
     if weighting == "ml":
         # ML 分支：加载持久化 artifact（契约校验 + 新鲜度红线均 fail-loud，见 ml_model_store）
         dates = sorted(set().union(*[set(df["date"]) for df in price_dfs.values()]))
-        model, feature_names, meta = load_model_artifact(cfg, available_dates=dates)
-        score = composite_score_ml(price_dfs, factors, model, feature_names)
+        model, feature_names, meta = load_model_artifact(cfg, available_dates=dates,
+                                                        as_of=as_of)
+        ml_score_cfg = dict(mf.get("walk_forward", {}).get("ml", {}) or {})
+        if mf.get("neutralize_size", False):
+            ml_score_cfg["neutralize_size"] = True
+        score = composite_score_ml(price_dfs, factors, model, feature_names,
+                                   ml_cfg=ml_score_cfg)
         result["model_meta"] = meta
         result["stale_days"] = sum(1 for d in dates
                                    if pd.Timestamp(d) > pd.Timestamp(meta["data_end"]))
