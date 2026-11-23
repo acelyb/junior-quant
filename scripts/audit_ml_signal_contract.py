@@ -42,6 +42,15 @@ def _selection_by_date(rows: list[dict]) -> dict[str, dict]:
     return out
 
 
+def _default_as_of(selections: dict[str, dict], daily_rows: list[dict]) -> str:
+    """Choose the latest selection date with a subsequent intraday execution."""
+    execution_dates = sorted({str(row["date"]) for row in daily_rows
+                               if row.get("phase") == "intraday"})
+    eligible = [date for date in selections
+                if any(exec_date > date for exec_date in execution_dates)]
+    return max(eligible or list(selections))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--snapshot", required=True)
@@ -92,7 +101,8 @@ def main() -> None:
             (wf.get("attribution_log") or {}).get("selection_scores", []))
         if not selections:
             raise SystemExit("回测没有 selection_scores；请扩大日期区间或检查数据覆盖")
-        as_of = args.as_of or sorted(selections)[-1]
+        daily = (wf.get("attribution_log") or {}).get("daily_returns", [])
+        as_of = args.as_of or _default_as_of(selections, daily)
         if as_of not in selections:
             raise SystemExit(f"as_of={as_of} 不在回测调仓日中，可选范围: "
                              f"{sorted(selections)[0]}..{sorted(selections)[-1]}")
@@ -116,7 +126,6 @@ def main() -> None:
                                      read_only=True, as_of=as_of,
                                      data_start=fetch_start)
 
-        daily = (wf.get("attribution_log") or {}).get("daily_returns", [])
         exec_dates = sorted({str(x["date"]) for x in daily if str(x["date"]) > as_of
                              and x.get("phase") == "intraday"})
         execution_date = exec_dates[0] if exec_dates else None
