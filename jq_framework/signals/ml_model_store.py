@@ -32,7 +32,9 @@ train/serve 零偏斜的保证（三层）：
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -213,22 +215,39 @@ def save_model_artifact(model, feature_names: list[str], meta: dict,
     meta 记 seeds 列表；加载侧重组为集成，predict=成员均值（与回测侧逐字同口径）。
     单种子裸 Booster 路径不变（model.txt，历史 artifact 兼容加载）。
     """
-    d = _artifact_root(models_dir) / f"ml_h{int(meta['horizon'])}_{pd.Timestamp(meta['data_end']):%Y%m%d}"
-    d.mkdir(parents=True, exist_ok=True)
-    if hasattr(model, "models"):  # _SeedEnsemble（按 duck-type 判定，避免跨模块硬依赖）
-        seeds = list(getattr(model, "seeds", []))
-        for s, m in zip(seeds, model.models):
-            best = int(getattr(m, "best_iteration", 0) or 0)
-            m.save_model(str(d / f"model_s{s}.txt"), num_iteration=best if best > 0 else None)
-        meta = {**meta, "ensemble": True, "seeds": seeds}
-    else:
-        best = int(getattr(model, "best_iteration", 0) or 0)
-        model.save_model(str(d / "model.txt"), num_iteration=best if best > 0 else None)
-    (d / "meta.json").write_text(
-        json.dumps({**meta, "feature_names": list(feature_names),
-                    "saved_at": datetime.now().isoformat(timespec="seconds")},
-                   ensure_ascii=False, indent=1), encoding="utf-8")
-    return d
+    root = _artifact_root(models_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    base_name = f"ml_h{int(meta['horizon'])}_{pd.Timestamp(meta['data_end']):%Y%m%d}"
+    stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f")
+    target = root / base_name
+    if target.exists():
+        target = root / f"{base_name}_{stamp}"
+    if target.exists():
+        raise FileExistsError(f"artifact 目录已存在，拒绝覆盖: {target}")
+    temp_dir = Path(tempfile.mkdtemp(prefix=f".{base_name}.", dir=root))
+    try:
+        if hasattr(model, "models"):  # _SeedEnsemble（按 duck-type 判定，避免跨模块硬依赖）
+            seeds = list(getattr(model, "seeds", []))
+            for s, m in zip(seeds, model.models):
+                best = int(getattr(m, "best_iteration", 0) or 0)
+                m.save_model(str(temp_dir / f"model_s{s}.txt"),
+                             num_iteration=best if best > 0 else None)
+            meta = {**meta, "ensemble": True, "seeds": seeds}
+        else:
+            best = int(getattr(model, "best_iteration", 0) or 0)
+            model.save_model(str(temp_dir / "model.txt"),
+                             num_iteration=best if best > 0 else None)
+        (temp_dir / "meta.json").write_text(
+            json.dumps({**meta, "feature_names": list(feature_names),
+                        "saved_at": datetime.now().isoformat(timespec="seconds")},
+                       ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(temp_dir, target)
+    except Exception:
+        for path in temp_dir.iterdir():
+            path.unlink()
+        temp_dir.rmdir()
+        raise
+    return target
 
 
 def load_model_artifact(cfg: dict, available_dates=None,
