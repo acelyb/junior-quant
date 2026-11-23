@@ -785,6 +785,10 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     params = _ml_base_params(ml_cfg, seeds[0])
     n_estimators = int(ml_cfg.get("n_estimators", 300))
     early_rounds = int(ml_cfg.get("early_stopping_rounds", 20))
+    # 仅用于拆分实验：用末段验证集选择 best_iter 后，再用完整训练窗口重拟合。
+    # 默认关闭，保持生产路径逐字不变；该开关不能把验证标签带入训练，只能扩大最终
+    # 拟合样本到 X/y，best_iter 仍来自时间隔离的验证集。
+    refit_full_sample = bool(ml_cfg.get("refit_full_sample", False))
 
     train_set = lgb.Dataset(X_tr, label=y_tr, feature_name=feature_names)
     callbacks = []
@@ -827,14 +831,22 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
                 if sel_diag:
                     diag["feature_selection"] = sel_diag
                 return None, feature_names, diag  # 退化→空仓
+            if refit_full_sample:
+                # 只在验证集成功选出轮数后重拟合；验证集仍只用于选 best_iter。
+                full_set = lgb.Dataset(X, label=y, feature_name=feature_names)
+                model = lgb.train(params, full_set, num_boost_round=best_iter)
             diag = {"status": "ok", "best_iter": best_iter, "n_estimators": n_estimators,
-                    "has_val_set": True, "n_train": len(X_tr), "n_val": len(X_val)}
+                    "has_val_set": True,
+                    "n_train": (len(X) if refit_full_sample else len(X_tr)),
+                    "n_val": len(X_val),
+                    "refit_full_sample": bool(refit_full_sample)}
         else:
             # 无验证集（样本不足留 gap 或样本过小）：不早停、用满 n_estimators 轮，best_iteration=0。
             # 这是 [[ml-best-iter-degradation-blindspot]] 的盲区之二——看起来"没退化"，实则可能
             # 过拟合且未早停。diag 记录 has_val_set=False 供统计区分，不改变模型决策（仍返回模型）。
             diag = {"status": "ok", "best_iter": 0, "n_estimators": n_estimators,
-                    "has_val_set": False, "n_train": len(X_tr), "n_val": 0}
+                    "has_val_set": False, "n_train": len(X_tr), "n_val": 0,
+                    "refit_full_sample": False}
         if sel_diag:
             diag["feature_selection"] = sel_diag
         return model, feature_names, diag
@@ -846,6 +858,8 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     # （M3：min_best_iter 解析与 hp 分支已上提至单种子早退前，语义零改动。）
     # （M3：min_best_iter 解析已上提至 hp 分支前，语义零改动。）
     models, kept_seeds, best_iter_by_seed, dropped_by_seed = [], [], {}, {}
+    full_set = (lgb.Dataset(X, label=y, feature_name=feature_names)
+                if refit_full_sample and val_set is not None else None)
     for s in seeds:
         p = dict(params)
         p["seed"] = s
@@ -860,6 +874,9 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
         if val_set is not None and bi <= min_best_iter:
             dropped_by_seed[s] = bi
             continue
+        if refit_full_sample and val_set is not None:
+            # 与单种子路径一致：best_iter 来自验证集，最终模型用完整 X/y 重拟合。
+            m = lgb.train(p, full_set, num_boost_round=bi)
         models.append(m)
         kept_seeds.append(s)
         best_iter_by_seed[s] = bi
@@ -872,9 +889,11 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     med_bi = int(np.median(list(best_iter_by_seed.values()))) if val_set is not None else 0
     diag = {"status": "ok", "best_iter": med_bi, "n_estimators": n_estimators,
             "has_val_set": val_set is not None,
-            "n_train": len(X_tr), "n_val": (len(X_val) if val_set is not None else 0),
+            "n_train": (len(X) if refit_full_sample and val_set is not None else len(X_tr)),
+            "n_val": (len(X_val) if val_set is not None else 0),
             "n_members": len(models), "seeds": kept_seeds,
-            "best_iter_by_seed": best_iter_by_seed}
+            "best_iter_by_seed": best_iter_by_seed,
+            "refit_full_sample": bool(refit_full_sample and val_set is not None)}
     if dropped_by_seed:
         diag["dropped_by_seed"] = dropped_by_seed
     if sel_diag:
