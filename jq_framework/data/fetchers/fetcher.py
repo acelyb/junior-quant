@@ -923,6 +923,7 @@ def describe_index_constituents(index_name: str, symbols: list[str] | None = Non
             "index": index_name,
             "source": "latest_constituent_snapshot_union",
             "point_in_time": False,
+            "point_in_time_supported": False,
             "effective_date_column": None,
             "n_symbols": n,
             "components": parts,
@@ -944,6 +945,10 @@ def describe_index_constituents(index_name: str, symbols: list[str] | None = Non
         "index": index_name,
         "source": "point_in_time" if has_date else "latest_constituent_snapshot",
         "point_in_time": bool(has_date),
+        # A dated column alone is only provenance metadata.  The current
+        # loader still reads the complete symbol column and does not filter by
+        # each backtest date, so it cannot yet claim point-in-time selection.
+        "point_in_time_supported": False,
         "effective_date_column": date_col,
         "n_symbols": int(n or 0),
         "cache_path": str(path),
@@ -963,6 +968,7 @@ def validate_constituent_provenance(metadata: dict,
     missing = [
         key for key in ("selection", "benchmark")
         if not bool((metadata.get(key) or {}).get("point_in_time"))
+        or not bool((metadata.get(key) or {}).get("point_in_time_supported"))
     ]
     if missing:
         raise ValueError(

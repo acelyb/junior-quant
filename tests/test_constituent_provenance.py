@@ -53,6 +53,14 @@ class ConstituentProvenanceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "point-in-time"):
             validate_constituent_provenance(metadata, require_point_in_time=True)
 
+    def test_dated_column_alone_does_not_claim_point_in_time_selection(self):
+        metadata = {
+            "selection": {"point_in_time": True, "point_in_time_supported": False},
+            "benchmark": {"point_in_time": True, "point_in_time_supported": False},
+        }
+        with self.assertRaisesRegex(ValueError, "point-in-time"):
+            validate_constituent_provenance(metadata, require_point_in_time=True)
+
     def test_point_in_time_requirement_is_opt_in(self):
         metadata = {
             "selection": {"point_in_time": False},
