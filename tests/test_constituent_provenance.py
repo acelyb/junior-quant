@@ -5,7 +5,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from jq_framework.data.fetchers.fetcher import describe_index_constituents
+from jq_framework.data.fetchers.fetcher import (
+    describe_index_constituents,
+    validate_constituent_provenance,
+)
 
 
 class ConstituentProvenanceTest(unittest.TestCase):
@@ -41,6 +44,21 @@ class ConstituentProvenanceTest(unittest.TestCase):
                     os.environ["QUANT_CACHE_DIR"] = old
         self.assertTrue(meta["point_in_time"])
         self.assertEqual(meta["effective_date_column"], "effective_date")
+
+    def test_required_point_in_time_fails_for_latest_membership(self):
+        metadata = {
+            "selection": {"point_in_time": False},
+            "benchmark": {"point_in_time": True},
+        }
+        with self.assertRaisesRegex(ValueError, "point-in-time"):
+            validate_constituent_provenance(metadata, require_point_in_time=True)
+
+    def test_point_in_time_requirement_is_opt_in(self):
+        metadata = {
+            "selection": {"point_in_time": False},
+            "benchmark": {"point_in_time": False},
+        }
+        validate_constituent_provenance(metadata, require_point_in_time=False)
 
 
 if __name__ == "__main__":

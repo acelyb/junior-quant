@@ -29,6 +29,7 @@ import pandas as pd
 import yaml
 
 from jq_framework.data.fetchers.fetcher import (get_index_constituents, describe_index_constituents,
+                                                validate_constituent_provenance,
                           get_batch_daily, get_index_daily, get_stock_industry_map,
                           get_index_real_daily)
 from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
@@ -1070,6 +1071,11 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         "benchmark": describe_index_constituents(bench_name, bench_syms),
         "warning": "当前成分缓存无生效日期时，历史窗口使用最新成分回填；不得视为 point-in-time 成分。",
     }
+    provenance_cfg = mf.get("universe_provenance", {}) or {}
+    validate_constituent_provenance(
+        universe_metadata,
+        require_point_in_time=bool(provenance_cfg.get("require_point_in_time", False)),
+    )
 
     # ML/ridge 宽训练池隔离：weighting∈{ml,ridge} 且配置 ml_train_universe 时，训练从更广的
     # 可投资池取样本（如 csi300∪500∪1000≈1800 只），但选股仍在 universe（csi1000）内——

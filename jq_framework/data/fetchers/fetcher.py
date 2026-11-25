@@ -950,6 +950,28 @@ def describe_index_constituents(index_name: str, symbols: list[str] | None = Non
     }
 
 
+def validate_constituent_provenance(metadata: dict,
+                                    require_point_in_time: bool = False) -> None:
+    """Fail loudly when a run requires dated membership but only latest lists exist.
+
+    The default keeps historical behavior unchanged.  Callers that are preparing a
+    point-in-time backtest can opt in and avoid silently treating today's members as
+    historical constituents.
+    """
+    if not require_point_in_time:
+        return
+    missing = [
+        key for key in ("selection", "benchmark")
+        if not bool((metadata.get(key) or {}).get("point_in_time"))
+    ]
+    if missing:
+        raise ValueError(
+            "要求 point-in-time 成分，但缓存没有有效日期字段: "
+            + ", ".join(missing)
+            + "。请先积累历史成分快照或导入带生效日期的成分表。"
+        )
+
+
 def _migrate_legacy_cache(cache_dir: str, symbol: str, adjust: str, start: str) -> None:
     """旧缓存键带 end 日期（stock_{sym}_{adj}_{start}_{end}），新键不带 end。
     若新键缺失但存在旧键文件，把最近一个旧文件重命名过来，避免重复全量拉取。"""
