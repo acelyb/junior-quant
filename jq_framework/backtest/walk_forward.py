@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 import os
 import sys
 from pathlib import Path
@@ -95,7 +96,8 @@ def load_config(path: str | None = None, market: str | None = None) -> dict:
     return _framework_load(path, market)
 
 
-def _segment_dates(dates: list, train_days: int, test_days: int, step_days: int):
+def _segment_dates(dates: list, train_days: int, test_days: int, step_days: int,
+                   test_start=None):
     """
     把日期轴切成 walk-forward 窗口。
 
@@ -106,6 +108,9 @@ def _segment_dates(dates: list, train_days: int, test_days: int, step_days: int)
     windows = []
     n = len(dates)
     start = 0
+    if test_start is not None:
+        first_test = bisect_left(dates, pd.Timestamp(test_start))
+        start = max(0, first_test - train_days)
     while start + train_days + test_days <= n:
         train = dates[start:start + train_days]
         test = dates[start + train_days:start + train_days + test_days]
@@ -1033,6 +1038,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     test_days: 测试段天数（约3个月）
     step_days: 滚动步长
     horizon: IC 计算的未来收益持有期
+    oos_start: 可选的严格样本外起点。行情仍从 backtest.start 向前预热，
+               但首个测试窗口从该日期或之后开始。缺省保持历史窗口语义。
     attribution: 若 True，旁路记录归因原料（每日各持仓股收益 + 每个调仓日各因子截面打分），
                  存入返回值的 attribution_log，供 attribution.py 做截面回归归因。默认关闭不影响性能
     read_only: True = 数据获取走 cache-only 模式（命中即读、不拉网不写、跳过 migrate）。
@@ -1323,7 +1330,10 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             cov = market_timer.coverage()
             print(f"  RSRS 大盘择时: 覆盖{cov[0]}天 均仓{cov[1]:.2f} 满仓{cov[3]*100:.0f}%")
 
-    windows = _segment_dates(dates, train_days, test_days, step_days)
+    oos_start = (mf.get("backtest", {}).get("oos_start")
+                 or mf.get("walk_forward", {}).get("oos_start"))
+    windows = _segment_dates(dates, train_days, test_days, step_days,
+                             test_start=oos_start)
     if verbose:
         print(f"切分: 训练{train_days}天 + 测试{test_days}天, 步长{step_days}天 → {len(windows)} 个窗口")
 
