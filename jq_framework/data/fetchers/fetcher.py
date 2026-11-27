@@ -172,6 +172,7 @@ def _atomic_write_parquet(path: Path, df: pd.DataFrame) -> None:
 
 _REANCHOR_FILE = ".reanchor_times.json"
 _BRIDGE_FILE = ".adjustment_bridges.json"
+_REVISION_FILE = ".revisions.json"
 
 # 原始（未复权）行情写入护栏（2026-10-29）：adjust="" 的缓存键（stock_{sym}__{start}）
 # 是全部复权数据的对照基准，也是"原始数据只读"这一长期约定的落点。它一旦被非数据层
@@ -327,19 +328,43 @@ def _bridge_adjusted_increment(cached: pd.DataFrame,
     if int(valid.sum()) < min_overlap:
         return None, None
     ratios = (old_close[valid] / new_close[valid]).astype(float)
-    bridge = float(ratios.median())
+    # 比例估计用聚合和而非中位数：低价股单根舍入偏差可达 ~2.5e-3，中位数
+    # 自身带同量级偏差会使 rel_err 翻倍误杀；聚合和让舍入误差相互抵消。
+    bridge = float(old_close[valid].sum() / new_close[valid].sum())
     if not pd.notna(bridge) or bridge <= 0:
         return None, None
     rel_err = (ratios / bridge - 1.0).abs()
-    if float(rel_err.max()) > tolerance:
+    # 比例稳定门按价格感知容差（P0-2）：old 与 new 各自带半分钱（0.005）舍入
+    # 误差，相对抖动上界 = 0.005/old + 0.005/new（2 元股合计 ~5e-3），固定
+    # 1e-4 会误杀真实重锚。0.006 = 半分钱 + 余量；tolerance 作为下限保留。
+    allowed = (0.006 / old_close[valid].abs()
+               + 0.006 / new_close[valid].abs()).clip(lower=tolerance)
+    if bool((rel_err > allowed).any()):
         return None, None
 
+    # volume 不随复权缩放：重叠区 volume 必须逐位一致，否则属源修订（T3），
+    # 不在桥接里静默保留旧值或猜测（P0-2：volume 修订曾必卡死）。
+    if "volume" in old.columns and "volume" in inc.columns:
+        ov = pd.to_numeric(old.set_index("date").loc[common, "volume"], errors="coerce")
+        nv = pd.to_numeric(inc.set_index("date").loc[common, "volume"], errors="coerce")
+        same = (ov == nv) | (ov.isna() & nv.isna())
+        if not bool(same.all()):
+            return None, None
+
     # old/new = bridge，故把旧历史乘以 1/bridge 转到最新数据源坐标。
+    # 只缩放 OHLC（复审 C-P2-6 核实）：amount 是源端原始成交额（真实货币，
+    # 非 close×volume 推算），不随复权坐标变化——保留旧 amount 是正确语义；
+    # volume 同理不缩放（上面已要求重叠区逐位一致）。
     scaled_old = old.copy()
     price_cols = [c for c in ("open", "high", "low", "close") if c in scaled_old.columns]
     for col in price_cols:
         scaled_old[col] = pd.to_numeric(scaled_old[col], errors="coerce") / bridge
-    merged, reason = _append_daily_increment(scaled_old, inc)
+    # 复验容差与舍入现实匹配（P0-2 修复）：old/bridge 与 new 各自带半分钱
+    # 舍入误差，合计上界 ≈0.005*s+0.005≈0.01；atol=0.012 留余量，rtol=1e-4
+    # 覆盖高价股。真实污染（分红幅度 ~1e-2 相对）仍远大于此门。
+    merged, reason = _append_daily_increment(scaled_old, inc,
+                                             rtol=tolerance, atol=0.012,
+                                             price_cols_only=True)
     if merged is None:
         return None, None
     meta = {
@@ -357,29 +382,192 @@ def _bridge_adjusted_increment(cached: pd.DataFrame,
 
 
 def _record_bridge(cache_dir: str, key: str, meta: dict) -> None:
-    """记录桥接参数；元数据失败不影响行情文件，但会打印警告。"""
+    """记录桥接参数；元数据失败不影响行情文件，但会打印警告。持锁防并发丢更新。"""
     root = Path(__file__).resolve().parents[3]
     path = root / cache_dir / _BRIDGE_FILE
     try:
-        records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        if not isinstance(records, dict):
-            records = {}
-        records[key] = {**meta, "recorded_at": datetime.now().isoformat()}
-        import tempfile
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(suffix=".tmp", dir=str(path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(records, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, path)
-        except Exception:
+        with _snapshot._flock(path.with_name(path.name + ".lock")):
+            records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            if not isinstance(records, dict):
+                records = {}
+            records[key] = {**meta, "recorded_at": datetime.now().isoformat()}
+            import tempfile
+            fd, tmp = tempfile.mkstemp(suffix=".tmp", dir=str(path.parent))
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(records, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
     except Exception as exc:
         print(f"[WARN] 复权桥接元数据写入失败 {key}: {exc}", flush=True)
+
+
+def _revisions_allowed(cfg: dict, futures: bool = False) -> bool:
+    """T3 源修订接受开关（修复计划 Phase 1.3）。
+
+    默认拒绝（保守，保护孤本）。期货结算价 provisional→final 修订高频且方向
+    明确，单独默认开启（data.accept_source_revisions_futures，默认 True）；
+    其余路径需显式 data.accept_source_revisions=true 或 QUANT_ACCEPT_REVISIONS=1。
+    每次接受修订前调用方须快照（snapshot.freeze），保证可回滚。
+    """
+    if os.environ.get("QUANT_ACCEPT_REVISIONS") == "1":
+        return True
+    if futures:
+        return bool(cfg.get("accept_source_revisions_futures", True))
+    return bool(cfg.get("accept_source_revisions", False))
+
+
+def _record_revisions(cache_dir: str, key: str, revisions: dict) -> None:
+    """记录源修订（old→new）审计日志，按 key 累积历史；与 _record_bridge 同范式。
+
+    这是 .revisions.json 的写入方；读取方为 scripts/cache_reconcile.py --list-revisions。
+    读-改-写全程持文件锁（复审 A-P1-3）：期货批量 8 线程并发 T3 接受时，无锁
+    append 会互相覆盖丢审计条目（实测 16 并发仅 2 存活）。mkstemp+replace 只防
+    半截文件，不防丢更新；修订日志是 T3 默认接受的审计前提，丢失不可自愈。
+    """
+    root = Path(__file__).resolve().parents[3]
+    path = root / cache_dir / _REVISION_FILE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _snapshot._flock(path.with_name(path.name + ".lock")):
+            records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            if not isinstance(records, dict):
+                records = {}
+            entry = {"revisions": revisions, "recorded_at": datetime.now().isoformat()}
+            records.setdefault(key, []).append(entry)
+            import tempfile
+            fd, tmp = tempfile.mkstemp(suffix=".tmp", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(records, f, ensure_ascii=False, indent=2, default=str)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+    except Exception as exc:
+        print(f"[WARN] 源修订日志写入失败 {key}: {exc}", flush=True)
+
+
+def _accept_source_revisions(cached: pd.DataFrame, incoming: pd.DataFrame,
+                             key: str, cache_dir: str,
+                             ) -> tuple[pd.DataFrame | None, dict | None]:
+    """T3：重叠区个别值变化视为源纠错，接受 incoming 值并留审计痕。
+
+    规则：cached 独有日期（孤本历史）永远保留；重叠日期取 incoming（源修订后
+    新值更正确）；incoming 独有日期追加（含更早历史扩展）。调用前内部强制快照。
+    返回 ``(merged, revisions)``；无法安全合并（空/缺列/重复日期）返回 (None, None)。
+    revisions 形如 {date: {col: [old, new]}}。
+
+    审计日志由**调用方在写盘成功后**落（复审 C-P1-2）：本函数只计算不写日志，
+    否则写盘失败（如 raw 内容护栏拒绝）时日志会声称接受了实际未落盘的修订。
+    分钟 bar 的键用完整时间戳（复审 A-P2-1）：按 str(d.date()) 键控会让同日
+    多根被修订 bar 互相覆盖，审计只剩最后一根。
+    """
+    if cached is None or cached.empty or incoming is None or incoming.empty:
+        return None, None
+    if "date" not in cached.columns or "date" not in incoming.columns:
+        return None, None
+    old = cached.copy()
+    inc = incoming.copy()
+    old["date"] = pd.to_datetime(old["date"])
+    inc["date"] = pd.to_datetime(inc["date"])
+    if old["date"].duplicated().any() or inc["date"].duplicated().any():
+        return None, None
+    if set(old.columns) - {"date"} - set(inc.columns):
+        return None, None
+    # 接受修订前显式快照（不依赖每日屏障的"当天第一次"语义），保证每次修订可回滚
+    try:
+        _snapshot.freeze(cache_dir, reason=f"revision:{key}")
+    except Exception as exc:
+        print(f"[WARN] 修订前快照失败，拒绝接受修订 {key}: {exc}", flush=True)
+        return None, None
+    common = sorted(set(old["date"]) & set(inc["date"]))
+    revisions: dict = {}
+    if common:
+        cols = [c for c in old.columns if c != "date" and c in inc.columns]
+        oc = old.set_index("date").loc[common, cols]
+        nc = inc.set_index("date").loc[common, cols]
+        for d in common:
+            for c in cols:
+                ov, nv = oc.at[d, c], nc.at[d, c]
+                both_nan = pd.isna(ov) and pd.isna(nv)
+                if not both_nan and ov != nv:
+                    dk = str(d.date()) if d == d.normalize() else str(d)
+                    revisions.setdefault(dk, {})[c] = [
+                        None if pd.isna(ov) else (ov.item() if hasattr(ov, "item") else ov),
+                        None if pd.isna(nv) else (nv.item() if hasattr(nv, "item") else nv),
+                    ]
+    inc_dates = set(inc["date"])
+    merged = pd.concat([old[~old["date"].isin(inc_dates)], inc], ignore_index=True)
+    merged = merged.sort_values("date").reset_index(drop=True)
+    return merged, revisions
+
+
+def _merge_full_refresh(cached: pd.DataFrame, fresh: pd.DataFrame,
+                        adjust: str, key: str, cache_dir: str,
+                        allow_revisions: bool = False,
+                        ) -> tuple[pd.DataFrame | None, object]:
+    """全量结果接入既有缓存（T1→T2→T3），孤本历史永不截断（修复计划 Phase 1.4）。
+
+    - fresh 为空 → 拒绝（绝不用空覆盖孤本，退市/到期合约源可能已不提供）
+    - cached 独有的更早日期永远保留；fresh 独有的更早日期允许扩展（全量语境；
+      增量路径仍禁回填，护栏不放松）。**raw 股票键例外**（复审 A-P1-2）：原始
+      基准只增不改，内容护栏禁止回填/改值，提前扩展或 T3 接受只会产出必被
+      写盘护栏撞死的合并结果（死胡同）——在合并层就拒绝并给独立缓存目录出口。
+    - 重叠区三级制：T1 恒等追加 / T2 稳定比例桥接 / T3 受控修订（allow_revisions）
+    - T3 规模门（复审 A-P2-4）：修订 bar 数 > 重叠区一半 = 源端方法论级历史重写
+      （如换月拼接算法变更），非"个别值纠错"，拒绝自动接受，转人工对账。
+    返回 ``(merged, meta)``；merged=None 时第二项为拒绝原因字符串。
+    meta 含 "revisions" 时由调用方**写盘成功后**落审计日志。
+    """
+    if fresh is None or fresh.empty:
+        return None, "全量结果为空，拒绝覆盖既有缓存"
+    if cached is None or cached.empty:
+        return fresh.copy(), None
+    is_raw_stock = (adjust == "" and key.startswith("stock_")
+                    and not key.startswith("stock_min_"))
+    if is_raw_stock:
+        allow_revisions = False  # raw 值修订永不可自动接受（写盘护栏必拒）
+    old = cached.copy()
+    new = fresh.copy()
+    old["date"] = pd.to_datetime(old["date"])
+    new["date"] = pd.to_datetime(new["date"])
+    old_min = old["date"].min()
+    earlier = new[new["date"] < old_min]
+    rest = new[new["date"] >= old_min]
+    if is_raw_stock and not earlier.empty:
+        return None, ("raw 原始基准禁止回填更早历史（只增不改）；确需更早历史请用独立缓存目录重建"
+                      "（QUANT_CACHE_DIR=<新目录> 重跑预热），勿动本缓存")
+    meta = None
+    if rest.empty:
+        merged = old
+    else:
+        merged, reason = _append_daily_increment(old, rest)
+        if merged is None and adjust in ("qfq", "hfq"):
+            merged, meta = _bridge_adjusted_increment(old, rest, adjust)
+        if merged is None and allow_revisions:
+            overlap_n = len(set(old["date"]) & set(rest["date"]))
+            merged, rev = _accept_source_revisions(old, rest, key, cache_dir)
+            if merged is not None and len(rev or {}) > max(1, overlap_n // 2):
+                return None, (f"源端大规模历史重写（{len(rev)}/{overlap_n} 重叠 bar 被改），"
+                              "非个别值纠错，拒绝自动接受；请人工核查数据源后受控处理")
+            if merged is not None:
+                meta = {"revisions": rev}
+        if merged is None:
+            return None, reason
+    if not earlier.empty:
+        merged = pd.concat([earlier, merged], ignore_index=True)
+        merged = merged.sort_values("date").reset_index(drop=True)
+    return merged, meta
 
 
 def _normalize(df: pd.DataFrame, date_col: str) -> pd.DataFrame:
@@ -417,12 +605,22 @@ def _normalize_futures(df: pd.DataFrame, date_col: str) -> pd.DataFrame:
 
 
 def _append_daily_increment(cached: pd.DataFrame,
-                            incoming: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
+                            incoming: pd.DataFrame,
+                            rtol: float = 1e-12,
+                            atol: float = 1e-12,
+                            price_cols_only: bool = False,
+                            ) -> tuple[pd.DataFrame | None, str | None]:
     """校验并追加日线增量，返回 ``(merged, reason)``。
 
     ``merged is None`` 表示不能安全追加，调用方必须走全量重建（qfq）或失败
     （原始键由 ``_assert_raw_append_only`` 拦截）。已有日期永远保留缓存版本，
     不使用 ``keep='last'`` 静默覆盖历史。
+
+    容差默认 1e-12（raw 键无换算，理应逐位一致）。复权桥接复验传
+    rtol=1e-4/atol=0.01：价格仅 2 位小数，重锚换算的舍入抖动 ~1e-4 量级，
+    1e-12 永远过不了（P0-2）；真实污染（分红幅度 ~1e-2 相对）仍远大于此门。
+    ``price_cols_only=True`` 时重叠校验只比 OHLC（volume 不随复权缩放，
+    由调用方单独处理）。
     """
     if cached is None or cached.empty:
         return incoming.copy(), None
@@ -444,12 +642,14 @@ def _append_daily_increment(cached: pd.DataFrame,
     cols = [c for c in old.columns if c != "date" and c in inc.columns]
     if set(old.columns) - {"date"} - set(inc.columns):
         return None, "增量缺少缓存列"
+    if price_cols_only:
+        cols = [c for c in cols if c in ("open", "high", "low", "close")]
     if common and cols:
         old_cmp = old.set_index("date").loc[common, cols].sort_index(axis=1)
         inc_cmp = inc.set_index("date").loc[common, cols].sort_index(axis=1)
         try:
             pd.testing.assert_frame_equal(old_cmp, inc_cmp, check_dtype=False,
-                                          check_exact=False, rtol=1e-12, atol=1e-12)
+                                          check_exact=False, rtol=rtol, atol=atol)
         except AssertionError:
             return None, "重叠日期值发生变化"
     old_min = min(old_dates)
@@ -610,7 +810,8 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
                           (df["date"] <= pd.Timestamp(end or "2199-12-31"))]
             return pd.DataFrame()
         raise _snapshot.StrictCacheMiss(
-            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py "
+            f"--daily --start {start} --adjust '{adjust}' 预热后重跑；键含 start，起点不同即不同文件）")
 
     # 1) 快路径：缓存未过期，直接读
     if not _need_refresh(path, max_days):
@@ -677,21 +878,42 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
     #    重锚超期（2026-10-23 接缝加固）。全量=单源单锚整段一致，天然无接缝。
     df = _fetch_stock_daily_raw(symbol, start, end, adjust)
     bridge_meta = None
+    rev_meta = None
     if path.exists():
         cached = pd.read_parquet(path)
-        merged, _reason = _append_daily_increment(cached, df)
+        # T1→T2→T3 三级接入；cached 独有的更早历史（孤本）永不截断。
+        # 空全量绝不用来覆盖非空缓存（_merge_full_refresh 内拒绝）。
+        merged, meta = _merge_full_refresh(
+            cached, df, adjust, key, cache_dir,
+            allow_revisions=_revisions_allowed(cfg) and bool(adjust))
         if merged is None:
-            merged, bridge_meta = _bridge_adjusted_increment(cached, df, adjust)
-        if merged is None:
+            if adjust == "":
+                # raw 原始基准只增不改：--apply-revisions/--rebase 的写盘必被
+                # 内容护栏撞死（复审 A-P1-2），不得指引必崩命令。
+                raise DataFetchError(
+                    f"raw 全量结果与原始基准冲突 {path.name}（{meta}）：原始键只增不改，"
+                    f"本框架拒绝自动接受源端对 raw 历史的改动。运行 python scripts/cache_reconcile.py "
+                    f"--key {key} 查看差异；确认为源错误则保留缓存等待源修复，确需采用新值请用"
+                    f"独立缓存目录重建（QUANT_CACHE_DIR=<新目录> 重跑预热），绝不删本缓存")
             raise DataFetchError(
-                f"{adjust or 'raw'} 全量结果无法安全接入既有缓存 {path.name}："
-                "历史覆盖不足或复权比例不稳定；请提供原始价/除权因子或新缓存目录")
+                f"{adjust} 全量结果与缓存存在非稳定修订 {path.name}（{meta}）："
+                f"运行 python scripts/cache_reconcile.py --key {key} 查看差异并受控处理"
+                "（诊断判 T2 用 --rebase 显式重锚 / 判 T3 用 --apply-revisions 接受源修订；绝不删缓存）")
         df = merged
+        if isinstance(meta, dict) and "bridge_old_over_new" in meta:
+            bridge_meta = meta
+        if isinstance(meta, dict) and meta.get("revisions"):
+            rev_meta = meta["revisions"]
     path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_parquet(path, df)  # 审计#14：全仓日线路径统一原子写，防半截 parquet
     _record_anchor(cache_dir, key)   # 全量重锚完成时刻（供 _anchor_fresh 周期性强制）
     if bridge_meta is not None:
         _record_bridge(cache_dir, key, bridge_meta)
+    if rev_meta:
+        # 写盘成功后才落修订日志（日志不得声称未落盘的接受）
+        _record_revisions(cache_dir, key, rev_meta)
+        print(f"[WARN] {key} 全量接入接受了 {len(rev_meta)} 天源修订（快照可回滚，"
+              f"日志 .revisions.json）", flush=True)
     return df
 
 
@@ -735,13 +957,14 @@ def get_futures_daily(symbol: str, start: str | None = None, end: str | None = N
         if path.exists():
             return pd.read_parquet(path)
         raise _snapshot.StrictCacheMiss(
-            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --futures 预热后重跑）")
 
     # 1) 快路径：缓存未过期直读
     if not _need_refresh(path, max_days):
         return pd.read_parquet(path)
 
-    # 2) 增量路径：有缓存且未超 full_refresh_days → 只补 last_date+1→end
+    # 2) 增量路径：有缓存且未超 full_refresh_days → 只补 last_date→end
+    #    （新浪源无区间参数，inc 从 last_date 起 → 重叠至多最后 1 bar）
     if path.exists() and not _need_full_refresh(path, full_refresh_days):
         try:
             cached = pd.read_parquet(path)
@@ -752,19 +975,59 @@ def get_futures_daily(symbol: str, start: str | None = None, end: str | None = N
                 # 新浪源无 start/end 增量参数，只能拉全量再截断（受 full_refresh_days 约束）
                 inc = _fetch_futures_daily_raw(symbol, last_date, end)
                 if inc is not None and not inc.empty:
-                    merged = pd.concat([cached, inc], ignore_index=True)
-                    merged = merged.drop_duplicates(subset=["date"], keep="last")
-                    merged = merged.sort_values("date").reset_index(drop=True)
+                    # 原 concat+keep="last" 会静默覆盖重叠历史；改三级校验（P0-4 同款）
+                    merged, reason = _append_daily_increment(cached, inc)
+                    _rev = None
+                    if merged is None:
+                        # 仅最后 1 bar 变化 = 结算价 provisional→final 等常规源纠错（T3）
+                        common = set(pd.to_datetime(cached["date"])) & set(pd.to_datetime(inc["date"]))
+                        last_ts = pd.Timestamp(cached["date"].iloc[-1])
+                        if common == {last_ts} and _revisions_allowed(cfg, futures=True):
+                            merged, _rev = _accept_source_revisions(
+                                cached, inc, key, cache_dir)
+                    if merged is None:
+                        print(f"[WARN] 期货主连增量校验失败，降级返回缓存: {path.name} ({reason})；"
+                              f"受控处理: python scripts/cache_reconcile.py --key {key}",
+                              flush=True)
+                        path.touch()
+                        return cached
                     _atomic_write_parquet(path, merged)
+                    if _rev:
+                        _record_revisions(cache_dir, key, _rev)
                     return merged
                 path.touch()  # 无新数据，刷新 mtime 标记已检查
                 return cached
-        except Exception:
-            pass  # 增量失败回退全量
+        except Exception as e:
+            # 网络/源故障（含返回空）：降级返回缓存，不中断回测
+            print(f"[WARN] 期货主连增量拉取失败，降级返回缓存: {path.name}: {str(e)[:80]}",
+                  flush=True)
+            path.touch()
+            return cached
 
-    # 3) 全量路径：无缓存 / 超 full_refresh_days / 增量失败兜底
-    df = _fetch_futures_daily_raw(symbol, start, end)
+    # 3) 全量路径：无缓存 / 超 full_refresh_days。合并而非覆盖（孤本保护）。
+    try:
+        df = _fetch_futures_daily_raw(symbol, start, end)
+    except Exception as e:
+        if path.exists():
+            print(f"[WARN] 期货主连全量拉取失败，降级返回缓存: {path.name}: {str(e)[:80]}", flush=True)
+            return pd.read_parquet(path)
+        raise
+    meta = None
+    if path.exists():
+        cached = pd.read_parquet(path)
+        merged, meta = _merge_full_refresh(
+            cached, df, "", key, cache_dir,
+            allow_revisions=_revisions_allowed(cfg, futures=True))
+        if merged is None:
+            print(f"[WARN] 期货主连全量无法安全接入缓存，降级返回缓存: {path.name} ({meta})；"
+                  f"受控处理: python scripts/cache_reconcile.py --key {key}", flush=True)
+            return cached
+        df = merged
     _atomic_write_parquet(path, df)
+    if isinstance(meta, dict) and meta.get("revisions"):
+        _record_revisions(cache_dir, key, meta["revisions"])
+        print(f"[WARN] {key} 期货主连全量接入接受了 {len(meta['revisions'])} 天源修订"
+              f"（快照可回滚，日志 .revisions.json）", flush=True)
     return df
 
 
@@ -850,7 +1113,7 @@ def get_index_constituents(index_name: str, read_only: bool = False) -> list[str
             if path.exists():
                 return pd.read_parquet(path)["symbol"].tolist()
             raise _snapshot.StrictCacheMiss(
-                f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
+                f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --constituents 预热后重跑）")
         elif not _need_refresh(path, max_days):
             return pd.read_parquet(path)["symbol"].tolist()
         seen: list[str] = []
@@ -880,7 +1143,7 @@ def get_index_constituents(index_name: str, read_only: bool = False) -> list[str
         if path.exists():
             return pd.read_parquet(path)["symbol"].tolist()
         raise _snapshot.StrictCacheMiss(
-            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --constituents 预热后重跑）")
     elif not _need_refresh(path, max_days):
         return pd.read_parquet(path)["symbol"].tolist()
 
@@ -962,6 +1225,11 @@ def validate_constituent_provenance(metadata: dict,
     The default keeps historical behavior unchanged.  Callers that are preparing a
     point-in-time backtest can opt in and avoid silently treating today's members as
     historical constituents.
+
+    P1-8：当前版本选股路径未接 PIT 闭环（加载器读全量 symbol 列，不按回测日过滤；
+    constituent_history.load_snapshot_as_of 无生产消费者），point_in_time_supported
+    恒 False——本门禁开启即必然 raise。报错必须如实说明并给可执行出口（关闭键），
+    不得引导"攒快照/导日期表"这类做了也无法通过门禁的无效操作。
     """
     if not require_point_in_time:
         return
@@ -972,9 +1240,14 @@ def validate_constituent_provenance(metadata: dict,
     ]
     if missing:
         raise ValueError(
-            "要求 point-in-time 成分，但缓存没有有效日期字段: "
+            "要求 point-in-time 成分，但当前版本选股路径不支持 PIT: "
             + ", ".join(missing)
-            + "。请先积累历史成分快照或导入带生效日期的成分表。"
+            + "。成分加载器读取全量 symbol 列、不按回测日期过滤，缓存即便带生效日期字段"
+            "也不构成 PIT 选股（point_in_time_supported 恒为 False）——积累快照或导入"
+            "带生效日期的成分表都不能让本门禁通过，请勿做此无效操作。可执行出口："
+            "① 设 multifactor.universe_provenance.require_point_in_time=false（默认值），"
+            "按最新成分运行，幸存者偏差边界已在报告 universe_metadata 中如实标注；"
+            "② 确需 PIT 选股：待 load_snapshot_as_of 接入选股闭环（合入后跟进项）后再开启。"
         )
 
 
@@ -1000,6 +1273,67 @@ def _migrate_legacy_cache(cache_dir: str, symbol: str, adjust: str, start: str) 
             pass
 
 
+def _classify_fetch_error(e: Exception) -> str:
+    """批量失败三分类（Phase 6）：预热缺失 / 合并守卫 / 网络与源。
+
+    合并守卫类失败指示系统性数据问题（复权漂移/源修订），≥1 即须额外告警；
+    网络类多为个别抖动，预热缺失走预热命令出口。
+    """
+    if isinstance(e, _snapshot.StrictCacheMiss):
+        return "cache_missing"
+    msg = str(e)
+    if "cache_reconcile" in msg or "拒绝覆盖" in msg or "非稳定修订" in msg:
+        return "merge_guard"
+    return "fetch_error"
+
+
+def _write_failure_manifest(kind: str, failures: list[tuple[str, str, str]]) -> str | None:
+    """失败清单落盘（带分类），返回文件路径字符串；落盘失败返回 None。"""
+    from datetime import datetime as _dt
+    try:
+        Path("reports").mkdir(exist_ok=True)
+        mf_path = Path("reports") / f"fetch_failures_{kind}_{_dt.now():%Y%m%d_%H%M%S}.txt"
+        mf_path.write_text(
+            "\n".join(f"{sym}\t{cls}\t{err}" for sym, err, cls in failures),
+            encoding="utf-8")
+        return str(mf_path)
+    except OSError:
+        return None
+
+
+def _check_batch_coverage(kind: str, out: dict, failures: list[tuple[str, str, str]],
+                          cfg: dict, prewarm_cmd: str,
+                          exempt: bool = False, progress: bool = True) -> None:
+    """批量覆盖率红线（Phase 6）：成功数/请求数 < data.min_batch_coverage → raise。
+
+    静默缩池是比崩溃更糟的失败——池子悄悄变小，结果看似正常实则不可采信。
+    降级可以，降级到红线以下必须升级为 C 类报错（报错含预热命令，照做重跑即过）。
+    exempt=True（skip_missing 诊断模式）或 min_batch_coverage<=0 时不拦截。
+    """
+    n = len(out)
+    if n == 0:
+        return
+    guard_fails = [s for s, _e, cls in failures if cls == "merge_guard"]
+    if guard_fails and progress:
+        print(f"[WARN] {kind}批量出现 {len(guard_fails)} 只合并守卫失败"
+              f"（系统性数据问题，非网络抖动）: {','.join(guard_fails[:10])}"
+              + ("..." if len(guard_fails) > 10 else "")
+              + "；逐只运行 python scripts/cache_reconcile.py --key <缓存键> 诊断",
+              flush=True)
+    ok_n = sum(1 for df in out.values() if df is not None and not df.empty)
+    cov = ok_n / n
+    threshold = float(cfg.get("min_batch_coverage", 0.95))
+    if exempt or threshold <= 0 or cov >= threshold:
+        return
+    # 清单文件名用英文 kind（_write_failure_manifest 的落盘名），报错指引里的
+    # glob 必须与真实文件名一致，否则照指引找文件是死路。
+    mk = {"日线": "daily", "分钟": "minute", "期货": "futures"}.get(kind, kind)
+    raise DataFetchError(
+        f"{kind}数据覆盖不足: {ok_n}/{n}={cov:.1%} < 红线 {threshold:.0%}"
+        f"（data.min_batch_coverage），结果不可采信。修复：运行 {prewarm_cmd} "
+        f"预热后重跑；失败明细见 reports/fetch_failures_{mk}_*.txt")
+
+
 def get_batch_daily(symbols: list[str], start: str = "2020-01-01",
                     adjust: str = "qfq", progress: bool = True,
                     read_only: bool = False, skip_missing: bool = False) -> dict[str, pd.DataFrame]:
@@ -1023,9 +1357,10 @@ def get_batch_daily(symbols: list[str], start: str = "2020-01-01",
     n = len(symbols)
     done = 0
     # 审计#15（2026-09-24）：失败清单落盘——原实现失败单只静默返回空 df，一次网络抖动
-    # 让部分股从选股池/基准消失、重跑结果即变且无据可查。现收集失败明细写
-    # reports/fetch_failures_<时间戳>.txt（返回语义不变：失败仍返回空 df 不中断整体）。
-    failures: list[tuple[str, str]] = []
+    # 让部分股从选股池/基准消失、重跑结果即变且无据可查。现收集失败明细（带三分类）写
+    # reports/fetch_failures_daily_<时间戳>.txt；Phase 6 追加覆盖率红线：失败超阈值
+    # 不再静默缩池，直接 raise（报错含预热命令）。
+    failures: list[tuple[str, str, str]] = []
 
     def _one(sym: str) -> tuple[str, pd.DataFrame]:
         # 严格 cache-only（P1-4）下跳过旧缓存键迁移的 os.rename（快照目录不可写）
@@ -1037,7 +1372,8 @@ def get_batch_daily(symbols: list[str], start: str = "2020-01-01",
         except Exception as e:
             if progress:
                 print(f"  {sym} 失败: {str(e)[:60]}")
-            failures.append((sym, str(e)[:200]))  # CPython list.append 原子，线程安全
+            # CPython list.append 原子，线程安全
+            failures.append((sym, str(e)[:200], _classify_fetch_error(e)))
             return sym, pd.DataFrame()
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -1050,16 +1386,13 @@ def get_batch_daily(symbols: list[str], start: str = "2020-01-01",
                 print(f"  [{done}/{n}] 已处理...")
 
     if failures:
-        from datetime import datetime as _dt
-        try:
-            Path("reports").mkdir(exist_ok=True)
-            mf_path = Path("reports") / f"fetch_failures_{_dt.now():%Y%m%d_%H%M%S}.txt"
-            mf_path.write_text(
-                "\n".join(f"{sym}\t{err}" for sym, err in failures), encoding="utf-8")
-            print(f"[WARN] {len(failures)}/{n} 只拉取失败（已从池中剔除）→ 明细 {mf_path}；"
+        mf = _write_failure_manifest("daily", failures)
+        if progress:
+            print(f"[WARN] {len(failures)}/{n} 只拉取失败（已从池中剔除）→ 明细 {mf or '落盘失败'}；"
                   f"重跑可恢复，勿在失败清单非空时采信当日结果", flush=True)
-        except OSError:
-            print(f"[WARN] {len(failures)}/{n} 只拉取失败（明细落盘失败）", flush=True)
+    _check_batch_coverage("日线", out, failures, cfg,
+                          f"python scripts/prewarm_cache.py --daily --start {start} --adjust '{adjust}'",
+                          exempt=skip_missing, progress=progress)
     # 键序确定性（2026-10-08，docs/quant_system/已知口径偏差.md §10）：上方 as_completed
     # 按线程完成序回填 → out 的键序逐调用随机。下游 ML 训练（walk_forward._train_ml_model）
     # 的 sym_data/current/特征行序、截面均值 np.nanmean 的求和序全部继承该序 → 行序/浮点和序
@@ -1189,7 +1522,7 @@ def get_index_real_daily(index_name: str, start: str = "2015-01-01", end: str | 
         if path.exists():
             return pd.read_parquet(path)
         raise _snapshot.StrictCacheMiss(
-            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --index 预热后重跑）")
 
     # 1) 快路径：缓存未过期直读
     if not _need_refresh(path, max_days):
@@ -1197,35 +1530,81 @@ def get_index_real_daily(index_name: str, start: str = "2015-01-01", end: str | 
 
     # 2) 增量路径：有缓存且未超 full_refresh_days → 只补 last_date+1→end
     if path.exists():
-        cached = pd.read_parquet(path)
+        try:
+            cached = pd.read_parquet(path)
+        except Exception as e:
+            # 缓存文件自身损坏（复审 A-P2-2 同类）：fail-loud 带恢复出口，
+            # 不是裸 traceback。指数历史可重拉（非孤本），移走损坏文件即可重建。
+            raise DataFetchError(
+                f"指数缓存损坏且无法读取: {path.name}: {str(e)[:80]}。"
+                f"修复：从快照恢复该文件（快照目录见 QUANT_SNAPSHOTS_ROOT），"
+                f"或移走损坏文件后重跑 python scripts/prewarm_cache.py --index") from e
         last_date = cached["date"].max() if not cached.empty else None
         days_since = ((pd.Timestamp(end) - pd.Timestamp(last_date)).days
                       if last_date is not None else full_refresh_days + 1)
         if last_date is not None and days_since <= full_refresh_days and days_since >= 0:
-            inc_start = (pd.Timestamp(last_date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+            # 起点往前压 10 个日历日制造 ≥5 交易日重叠（与 get_stock_daily 同法）。
+            # 原 last_date+1 起点构造性零重叠，被校验判失败 → 缓存过期 1 天必崩（P0-1）。
+            inc_start = (pd.Timestamp(last_date) - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
             if inc_start <= end:
+                key = f"index_real_{index_name}"
                 try:
                     new = _fetch_index_real_raw(code, inc_start, end)
                     if new is not None and not new.empty:
                         merged, reason = _append_daily_increment(cached, new)
+                        _rev = None
+                        if merged is None and _revisions_allowed(cfg):
+                            merged, _rev = _accept_source_revisions(
+                                cached, new, key, cache_dir)
                         if merged is None:
-                            raise DataFetchError(
-                                f"指数重叠数据变化，拒绝覆盖历史: {path.name} ({reason})")
+                            # 护栏留在写路径（绝不写未验证数据），读路径降级返回缓存
+                            print(f"[WARN] 指数增量校验失败，降级返回缓存: {path.name} ({reason})；"
+                                  f"受控处理: python scripts/cache_reconcile.py --key {key}",
+                                  flush=True)
+                            path.touch()
+                            return cached
                         _atomic_write_parquet(path, merged)
+                        if _rev:
+                            _record_revisions(cache_dir, key, _rev)
                         return merged
                     path.touch()  # 无新数据，刷新 mtime 标记已检查
                     return cached
-                except DataFetchError:
-                    raise
-                except Exception:
+                except Exception as e:
+                    # 网络/源故障（含"返回空"）：降级返回缓存，不中断回测。
+                    # 原 except DataFetchError: raise 连空窗兜底都拦掉了（P0-1）。
+                    print(f"[WARN] 指数增量拉取失败，降级返回缓存: {path.name}: {str(e)[:80]}",
+                          flush=True)
                     path.touch()
-                    return cached  # 增量失败回退缓存，不中断回测
+                    return cached
             path.touch()
             return cached
 
-    # 3) 全量路径：无缓存 / 超过 full_refresh_days（也用于刷新历史）
-    df = _fetch_index_real_raw(code, start, end)
+    # 3) 全量路径：无缓存 / 超过 full_refresh_days（也用于刷新历史）。
+    #    合并而非覆盖：cached 独有的更早历史（孤本）永不截断（P2-17）。
+    key = f"index_real_{index_name}"
+    try:
+        df = _fetch_index_real_raw(code, start, end)
+    except Exception as e:
+        if path.exists():
+            print(f"[WARN] 指数全量拉取失败，降级返回缓存: {path.name}: {str(e)[:80]}", flush=True)
+            return pd.read_parquet(path)
+        raise
+    meta = None
+    if path.exists():
+        cached = pd.read_parquet(path)
+        merged, meta = _merge_full_refresh(
+            cached, df, "", key, cache_dir,
+            allow_revisions=_revisions_allowed(cfg))
+        if merged is None:
+            print(f"[WARN] 指数全量无法安全接入缓存，降级返回缓存: {path.name} ({meta})；"
+                  f"受控处理: python scripts/cache_reconcile.py --key {key}", flush=True)
+            return cached
+        df = merged
     _atomic_write_parquet(path, df)
+    if isinstance(meta, dict) and meta.get("revisions"):
+        _record_revisions(cache_dir, key, meta["revisions"])
+        print(f"[WARN] {key} 指数全量接入接受了 {len(meta['revisions'])} 天源修订"
+              f"（快照可回滚，日志 .revisions.json）", flush=True)
     return df
 
 
@@ -1257,7 +1636,7 @@ def get_stock_industry_map(read_only: bool = False) -> dict[str, str]:
             return dict(zip(df["symbol"].astype(str).str.zfill(6), df["industry"]))
     if read_only:
         raise _snapshot.StrictCacheMiss(
-            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --industry 预热后重跑）")
 
     import akshare as ak
     industry_map: dict[str, str] = {}

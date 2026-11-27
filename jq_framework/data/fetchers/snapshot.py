@@ -156,16 +156,27 @@ def freeze(cache_dir: str | Path = "data/cache", reason: str = "") -> str:
     root = snapshots_root()
     stat_digest, n_files = _stat_digest(cache)
     cmap = _const_map(cache)
+    # 修订/重锚前快照必须新代际（复审 A-P1-1）：stat 摘要只覆盖 stock/index/fin
+    # 三类文件，期货主连/逐合约/carry/规则表不在指纹内——若走幂等复用，"当日屏障
+    # 已冻 → 期货追加新 bar → 结算修订触发 T3"会复用不含新 bar 的旧快照，回滚丢数据。
+    # cp -al 本体是全目录硬链接（含全部期货文件），强制新代际即捕获真实修订前状态。
+    # FILE_PATTERNS 不动（历史指纹兼容），仅这两类 reason 跳过复用。
+    force = str(reason).startswith(("revision:", "rebase:"))
     # 内容级幂等：已有快照与当前状态完全一致（stat 摘要 + 全部 const 内容）→ 直接复用，
     # 状态未变不新增代际（同日重复冻结零成本；"刷新无实改"的日子也不产生空代际）。
-    for m in list_snapshots():
-        if (m.get("cache_stat_sha1") == stat_digest
-                and m.get("const_sha1") == cmap):
-            return m["snapshot_id"]
+    if not force:
+        for m in list_snapshots():
+            if (m.get("cache_stat_sha1") == stat_digest
+                    and m.get("const_sha1") == cmap):
+                return m["snapshot_id"]
     body = hashlib.sha1((f"{stat_digest}|"
                         + ",".join(f"{k}:{v}" for k, v in sorted(cmap.items()))
                         ).encode("utf-8")).hexdigest()
-    sid = f"{datetime.now():%Y%m%d-%H%M%S}-{body[:12]}"
+    # 强制代际带微秒：同秒内两次修订（期货批量并发）指纹可能相同，防 sid 碰撞
+    # 命中 dest.exists() 又复用回旧快照。
+    stamp = (f"{datetime.now():%Y%m%d-%H%M%S-%f}" if force
+             else f"{datetime.now():%Y%m%d-%H%M%S}")
+    sid = f"{stamp}-{body[:12]}"
     dest = root / sid
     with _flock(root / ".freeze.lock"):
         if dest.exists():

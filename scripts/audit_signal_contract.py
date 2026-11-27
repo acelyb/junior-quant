@@ -76,7 +76,22 @@ def main() -> None:
         raise SystemExit("回测没有 selection_scores；请扩大日期区间或检查数据覆盖")
     as_of = args.as_of or sorted(selections)[-1]
     if as_of not in selections:
-        raise SystemExit(f"as_of={as_of} 不在回测调仓日中，可选范围: {sorted(selections)[0]}..{sorted(selections)[-1]}")
+        # P1-9：键可能是 'YYYY-MM-DD 00:00:00'（str(Timestamp)），用户传 'YYYY-MM-DD'
+        # 会精确匹配失败 → 按日历日归一化匹配，消除格式死路。
+        # 复审 C-P2-9：非法日期给干净 SystemExit（非裸 traceback）；多匹配列出候选。
+        try:
+            norm = str(pd.Timestamp(as_of).date())
+        except (ValueError, TypeError):
+            raise SystemExit(
+                f"as_of={as_of!r} 不是合法日期（格式 YYYY-MM-DD）；"
+                f"可选范围: {sorted(selections)[0]}..{sorted(selections)[-1]}")
+        cand = [k for k in selections if str(pd.Timestamp(k).date()) == norm]
+        if len(cand) == 1:
+            as_of = cand[0]
+        elif len(cand) > 1:
+            raise SystemExit(f"as_of={as_of} 匹配到多个调仓日键: {cand}；请逐字传入其一")
+        else:
+            raise SystemExit(f"as_of={as_of} 不在回测调仓日中，可选范围: {sorted(selections)[0]}..{sorted(selections)[-1]}")
     ref = selections[as_of]
     signal = run_daily_portfolio(cfg, prev_holdings=ref["previous"],
                                  weighting="static", verbose=False,
@@ -115,6 +130,9 @@ def main() -> None:
         "execution_weights": execution_weights,
         "signal_weights": signal.get("weights", {}),
         "tradability": signal.get("tradability", {}),
+        # 复审 B-P2-4：因子数据降级/覆盖率必须进审计 JSON——否则"目标不一致"
+        # 可能只是单边数据降级，读结果的人无从分辨。
+        "factor_data_diag": signal.get("factor_data_diag"),
     }
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
 

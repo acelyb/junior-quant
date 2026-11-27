@@ -45,7 +45,7 @@ from jq_framework.risk.cppi import CPPITimer
 from jq_framework.risk.vol_target import VolTargetTimer
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
-from jq_framework.backtest.execution import execution_returns
+from jq_framework.backtest.execution import execution_returns, vol_relative_weights
 
 # 训练段 IC 计算的并行化：各因子 IC 互相独立，多进程并行（线程因 GIL 在纯 Python
 # 的逐日×逐股循环上不释放，实测反而更慢）。fork 模式下子进程继承父内存，
@@ -1180,6 +1180,14 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     valid = {s: df for s, df in price_dfs.items() if not df.empty}
     all_dates = sorted(set().union(*[set(df["date"]) for df in valid.values()]))
     dates = [d for d in all_dates if start_dt <= d <= pd.Timestamp(bt["end"])]
+    if not dates:
+        # 复审 B-P2-9：空 dates 原会先在 verbose 打印/基准段 dates[0] 抛 IndexError
+        # （裸崩溃无出口）。fail-loud 带可执行修复。
+        raise RuntimeError(
+            f"无可用交易日：行情按 [{start_dt:%Y-%m-%d}, {bt['end']}] 过滤后为空"
+            f"（原始数据共 {len(all_dates)} 天）。常见原因：backtest.start/end 超出数据范围"
+            f"或缓存为空。修复：python scripts/prewarm_cache.py --daily "
+            f"--start {start_dt:%Y-%m-%d} 预热，或调整 multifactor.backtest.start/end")
     if verbose:
         print(f"总区间: {dates[0].date()} -> {dates[-1].date()}, 共 {len(dates)} 个交易日")
 
@@ -1246,8 +1254,10 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 factor.industry_neutral = True
                 factor.set_industry_map(industry_map)
         except Exception as e:
-            if verbose:
-                print(f"  行业映射拉取失败，跳过中性化: {e}")
+            # 降级必须可见（复审 B-P2-5 同类）：verbose=False 的批量/worker 运行
+            # 里静默跳过中性化 = 特征值语义变了却无迹可查。
+            print(f"[WARN] 行业映射拉取失败，跳过中性化（特征值语义降级）: {e}",
+                  flush=True)
 
     # 基本面因子数据注入（若有任何 is_fundamental 因子）
     has_fund = any(getattr(f, "is_fundamental", False) for f, _ in factors)
@@ -1262,8 +1272,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 ok = sum(1 for v in fund_data.values() if v is not None and not v.empty)
                 print(f"  基本面数据: {ok}/{len(all_syms)} 只股票就绪")
         except Exception as e:
-            if verbose:
-                print(f"  基本面数据拉取失败，基本面因子将返回 None: {e}")
+            print(f"[WARN] 基本面数据拉取失败，基本面因子将返回 None（特征降级）: {e}",
+                  flush=True)
 
     # 风控
     risk_cfg = mf.get("risk", {})
@@ -1330,12 +1340,28 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             cov = market_timer.coverage()
             print(f"  RSRS 大盘择时: 覆盖{cov[0]}天 均仓{cov[1]:.2f} 满仓{cov[3]*100:.0f}%")
 
+    # oos_start 作用域 = 股票 walk-forward（P1-7）：期货侧不读此键，读 futures.start/end
+    # （两者回测区间本就不同，不强制对齐）。配置键 multifactor.backtest.oos_start。
     oos_start = (mf.get("backtest", {}).get("oos_start")
                  or mf.get("walk_forward", {}).get("oos_start"))
     windows = _segment_dates(dates, train_days, test_days, step_days,
                              test_start=oos_start)
+    if not windows:
+        # P1-6：空窗原会落到 _stats 的 KeyError（报错误导，死路）。照抄期货侧守卫
+        # （futures_walk_forward），并指明 oos_start 超范围这一最常见根因与合法范围。
+        lo, hi = dates[0], dates[-1]
+        if oos_start:
+            raise RuntimeError(
+                f"分窗切片为空：oos_start={oos_start} 与数据范围 [{lo:%Y-%m-%d}, {hi:%Y-%m-%d}] "
+                f"或 train={train_days}/test={test_days} 不兼容（OOS 起点须 ≤ 数据末端−test_days）。"
+                f"改配置 multifactor.backtest.oos_start 到范围内即过")
+        raise RuntimeError(
+            f"分窗切片为空：train={train_days} test={test_days} 超过数据长度 {len(dates)}")
     if verbose:
         print(f"切分: 训练{train_days}天 + 测试{test_days}天, 步长{step_days}天 → {len(windows)} 个窗口")
+        if oos_start:
+            # 钳位可见：配置起点早于数据起点时，实际首窗测试段晚于配置值
+            print(f"  OOS 起点: 配置 {oos_start} → 实际首窗测试段 {windows[0][1][0]:%Y-%m-%d}")
 
     top_n = mf["select"]["top_n"]
     # 换手缓冲：优先取分池覆盖（buffer_by_universe[当前universe]，A/B 结论 csi500→8/csi1000→16，
@@ -1872,10 +1898,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 target_w = 1.0 / len(new_syms) if new_syms else 0
                 new_weights = {s: target_w for s in new_syms}
                 if risk.target_vol is not None and new_syms:
-                    mults = {s: risk.vol_weight_multiplier(s, date, valid) for s in new_syms}
-                    total_mult = sum(mults.values()) or 1.0
-                    avg_mult = total_mult / len(new_syms)
-                    new_weights = {s: target_w * mults[s] / avg_mult for s in new_syms}
+                    # P1-10：权重归一化唯一实现（execution.vol_relative_weights），
+                    # 与 portfolio_runner/信号侧共享；异常向上传播（引擎 fail-loud）。
+                    new_weights = vol_relative_weights(new_syms, date, valid, risk)
                 # 大盘择时仓位乘数（RSRS）：对整个组合统一缩放总仓位（满仓→底仓）。
                 # 在个股波动率加权（相对权重层）之后、交易成本计算之前施加（总仓位层），
                 # 串联非并联。默认关闭时 get_multiplier 恒 1.0 无开销。

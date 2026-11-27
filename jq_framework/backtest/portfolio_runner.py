@@ -25,7 +25,7 @@ from jq_framework.factors.composite import load_factor, composite_score, select_
 from jq_framework.risk.timing import MarketTimer
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
-from jq_framework.backtest.execution import execution_returns
+from jq_framework.backtest.execution import execution_returns, vol_relative_weights
 
 
 def load_config(path: str | None = None, market: str | None = None) -> dict:
@@ -216,10 +216,8 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
             new_weights = {s: target_w for s in new_syms}
             # 波动率加权：高波动个股降权，低波动个股加权，总仓位不变
             if risk.target_vol is not None and new_syms:
-                mults = {s: risk.vol_weight_multiplier(s, date, valid) for s in new_syms}
-                total_mult = sum(mults.values()) or 1.0
-                avg_mult = total_mult / len(new_syms)
-                new_weights = {s: target_w * mults[s] / avg_mult for s in new_syms}
+                # P1-10：权重归一化唯一实现（与 walk_forward/信号侧共享）
+                new_weights = vol_relative_weights(new_syms, date, valid, risk)
             # 大盘择时仓位乘数（RSRS）：对整个组合统一缩放总仓位（满仓→底仓）。
             # 在个股波动率加权（相对权重层）之后、交易成本计算之前施加（总仓位层），
             # 串联非并联。默认关闭时 get_multiplier 恒 1.0 无开销。

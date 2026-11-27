@@ -68,6 +68,31 @@ class DataIntegrityTests(unittest.TestCase):
         # Old rows are converted once to the latest source coordinate.
         self.assertEqual(float(merged.iloc[0]["close"]), 5.0)
 
+    def test_adjusted_increment_bridges_rounded_reanchor(self):
+        """Phase 8 真实化：2 位小数舍入夹具（真实 A 股价格形态）。
+
+        精确 2.0 倍乘夹具测不出"复验容差 1e-12 过紧"（P0-2）——舍入后
+        old/bridge 与 new 必有 ~1e-4 量级残差，容差必须匹配舍入现实。
+        比例 0.95（一次分红量级），~10 元价位。
+        """
+        import numpy as np
+        dates = pd.bdate_range("2026-01-01", periods=30)
+        base = np.round(10 + np.sin(np.arange(30) / 5.0) * 0.8, 2)
+        cached = pd.DataFrame({
+            "date": dates, "open": base, "high": base, "low": base,
+            "close": base, "volume": [100.0] * 30,
+        })
+        reanchored = np.round(base * 0.95, 2)  # 除息重锚 + 舍入
+        incoming = pd.DataFrame({
+            "date": dates[-10:], "open": reanchored[-10:],
+            "high": reanchored[-10:], "low": reanchored[-10:],
+            "close": reanchored[-10:], "volume": [100.0] * 10,
+        })
+        merged, meta = _bridge_adjusted_increment(cached, incoming, "qfq")
+        self.assertIsNotNone(merged, "舍入后的真实重锚被误杀（容差过紧回归）")
+        self.assertAlmostEqual(meta["bridge_old_over_new"], 1 / 0.95, delta=0.01)
+        self.assertEqual(len(merged), 30)
+
     def test_adjusted_increment_rejects_unstable_anchor(self):
         cached = _frame([
             ("2026-01-01", 10, 10), ("2026-01-02", 11, 11),
