@@ -30,7 +30,7 @@ import yaml
 from jq_framework.data.fetchers.fetcher import get_index_constituents, get_batch_daily
 from jq_framework.factors.composite import composite_score, select_portfolio
 from jq_framework.factors.composite_ml import composite_score_ml
-from jq_framework.backtest.limits import is_tradeable
+from jq_framework.backtest.limits import board_limit_fraction, is_tradeable
 from jq_framework.risk.manager import RiskManager
 from jq_framework.signals.ml_model_store import (
     resolve_serving_universe, build_production_factors, load_model_artifact,
@@ -254,8 +254,8 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
             prev_close = float(df["close"].iloc[-2])
             if prev_close > 0:
                 chg = close / prev_close - 1
-                # 主板 10%；创业板(300)/科创板(688) 20%（ST 5% 无名称数据源，忽略）
-                thr = 0.195 if s.startswith(("300", "688")) else 0.095
+                # 收盘提示保留原有的 0.5 个百分点容差，板块幅度按该行情日期取值。
+                thr = board_limit_fraction(s, last["date"]) - 0.005
                 if chg >= thr:
                     limit_up.add(s)
 

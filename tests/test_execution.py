@@ -3,6 +3,7 @@ import unittest
 import pandas as pd
 
 from jq_framework.backtest.execution import execution_returns
+from jq_framework.backtest.limits import is_tradeable
 from unittest.mock import patch
 
 
@@ -16,6 +17,24 @@ def _prices(rows):
 
 
 class ExecutionReturnTests(unittest.TestCase):
+    def test_open_limit_uses_board_rule_in_force_on_trade_date(self):
+        for sym, date, fraction, blocked in [
+            ("300762", "2020-02-03", 0.10, True),
+            ("300762", "2020-08-21", 0.10, True),
+            ("300762", "2020-08-24", 0.10, False),
+            ("300762", "2020-08-24", 0.20, True),
+            ("301001", "2021-10-08", 0.20, True),
+            ("688300", "2020-02-03", 0.10, False),
+            ("600328", "2020-08-24", 0.10, True),
+        ]:
+            for side, sign in [("sell", -1), ("buy", 1)]:
+                with self.subTest(sym=sym, date=date, side=side, fraction=fraction):
+                    today = pd.Timestamp(date)
+                    op = 100 * (1 + sign * fraction)
+                    prices = {sym: _prices([(today - pd.offsets.BDay(), 100, 100),
+                                            (today, op, op)])}
+                    self.assertEqual(is_tradeable(sym, today, prices, side), not blocked)
+
     def test_new_position_starts_at_open(self):
         date = pd.Timestamp("2026-01-02")
         prices = {"A": _prices([
