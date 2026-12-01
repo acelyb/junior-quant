@@ -1507,12 +1507,82 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 归因原料（attribution=True 时填充）：每日各持仓股收益 + 每个调仓日各因子截面打分
     attribution_log = {"daily_returns": [], "selection_scores": [], "ml_exposure": []}
 
-    def get_open(sym, date):
+    def get_open(sym, date, *, require_trade=False):
         df = valid.get(sym)
         if df is None:
             return None
         row = df[df["date"] == date]
-        return row["open"].iloc[0] if not row.empty else None
+        if row.empty or (require_trade and "volume" in row and row["volume"].eq(0).any()):
+            return None
+        return row["open"].iloc[0]
+
+    # Keep exit orders separate so that an unfilled sale survives a model change.
+    liquidation_weights = {}
+    liquidation_entries = {}
+
+    def mark_day(date, window, port_ret, day_cost, legs):
+        nonlocal nav, bench_nav
+        if attribution:
+            attribution_log["daily_returns"].extend({"window": window, **leg} for leg in legs)
+        cppi_w = cppi_timer.update(nav) if cppi_timer.enabled else 1.0
+        vt_w = vol_target_timer.update(nav) if vol_target_timer.enabled else 1.0
+        if layers_enabled:
+            rsrs = market_timer.get_multiplier(date) if market_timer.enabled else 1.0
+            port_ret *= min(rsrs, cppi_w, vt_w)
+        else:
+            # Single-layer RSRS is already reflected in the position weights.
+            port_ret *= min(cppi_w, vt_w)
+        nav *= (1 + port_ret) * (1 - day_cost)
+        br = bench_ret.get(date, 0.0)
+        bench_nav *= 1 + (0.0 if pd.isna(br) else br)
+        nav_series.append({"date": date, "nav": nav})
+        bench_series.append({"date": date, "nav": bench_nav})
+
+    def liquidate_day(date, window):
+        nonlocal liquidation_weights, total_cost, rejected_sells
+        overnight, legs = execution_returns(liquidation_weights, {}, date, valid)
+        open_values = liquidation_weights.copy()
+        for leg in legs:
+            open_values[leg["symbol"]] *= 1 + leg["ret"]
+        # Values are expressed in units of yesterday's closing NAV.
+        sold_value = 0.0
+        for symbol in list(open_values):
+            op = get_open(symbol, date, require_trade=True)
+            if (op is None or pd.isna(op) or not np.isfinite(op) or op <= 0
+                    or not is_tradeable(symbol, date, valid, "sell")):
+                rejected_sells += 1
+                continue
+            sold_value += open_values.pop(symbol)
+            for entry_price in liquidation_entries.pop(symbol):
+                if collect_exit_pnls:
+                    pnl = op / entry_price - 1
+                    exit_pnls["passive"].append(pnl)
+                    if collect_exit_events:
+                        exit_events.append({"symbol": symbol, "sell_date": date, "reason": "passive",
+                                            "sell_price": op, "pnl": pnl})
+        sold_weight = sold_value / (1 + overnight)
+        day_cost = sold_weight * cost_sell
+        if sold_weight:
+            turnovers.append(sold_weight / 2)  # one-sided turnover for sales only
+        total_cost += day_cost
+        net_open = (1 + overnight) * (1 - day_cost)
+        post = {s: value / net_open for s, value in open_values.items()}
+        intraday, day_legs = execution_returns({}, post, date, valid)
+        for leg in day_legs:
+            post[leg["symbol"]] *= 1 + leg["ret"]
+        liquidation_weights = {s: value / (1 + intraday) for s, value in post.items()}
+        mark_day(date, window, (1 + overnight) * (1 + intraday) - 1, day_cost, legs + day_legs)
+
+    def active_dates(dates, window):
+        for date in dates:
+            marked = bool(liquidation_weights)
+            if marked:
+                liquidate_day(date, window)
+                if liquidation_weights:
+                    continue
+            # On the last fill date the open has settled, but the close can
+            # already form a fresh signal for the following open.
+            yield date, marked
 
     for wi, (train_dates, test_dates) in enumerate(windows):
         # --- 训练：在训练段算各因子方向（linear）/ 训练 ML 模型（ml）---
@@ -1567,20 +1637,29 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             direction_log.append({"window": wi, "train_end": train_end, **{k: v for k, v in dirs.items()}})
 
         if not directed or (weighting in ("ml", "ridge") and ml_model is None):
-            # 所有因子都不显著（linear）/ 样本不足（ml/ridge）：该测试段空仓
+            w_nav_start = nav
+            pending_trade = None
+            days_since_rebal = 0
+            # Snapshot the same aggregate weights the active path held at the close.
+            books = [holdings]
+            if layers_enabled:
+                books = [st["holdings"] for st in lstate.values()]
+                for st in lstate.values():
+                    st["pending_trade"] = None
+                    st["days_since_rebal"] = 0
+            for book in books:
+                for symbol, position in book.items():
+                    weight = 1 / len(books) / len(book) if layers_enabled else position["weight"]
+                    liquidation_weights[symbol] = liquidation_weights.get(symbol, 0.0) + weight
+                    liquidation_entries.setdefault(symbol, []).append(position["entry_price"])
+                book.clear()
             for date in test_dates:
-                br = bench_ret.get(date, 0.0)
-                if br is None or (isinstance(br, float) and np.isnan(br)):
-                    br = 0.0
-                bench_nav *= (1 + br)
-                nav_series.append({"date": date, "nav": nav})
-                bench_series.append({"date": date, "nav": bench_nav})
+                liquidate_day(date, wi)
             window_reports.append({"window": wi, "train_end": train_end,
                                    "window_start": str(test_dates[0].date()),
                                    "window_end": str(test_dates[-1].date()),
                                    "n_days": len(test_dates),
-                                   # 空仓窗：策略 nav 不动，窗口收益恒 0；基准照常推进
-                                   "window_return": 0.0,
+                                   "window_return": nav / w_nav_start - 1,
                                    "bench_window_return": bench_nav / w_bench_start - 1,
                                    "status": "all_factors_insignificant"})
             continue
@@ -1662,7 +1741,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                         pos[_s] = pos.get(_s, 0.0) + _base
                 return pos
 
-            for date in test_dates:
+            for date, marked in active_dates(test_dates, wi):
                 day_cost = 0.0
                 # Snapshot positions before open execution.  These positions
                 # carry the close-to-open return even when a stop or rebalance
@@ -1738,27 +1817,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                     for ln in pending_layers:
                         lstate[ln]["holdings"] = temp_hold[ln]
                         lstate[ln]["pending_trade"] = None
-                # (c) 当日收益 + 顶层总仓位缩放（RSRS/CPPI/vol-target，默认全关→恒1.0）
-                # 隔夜段属于开盘前仓位，开盘后段属于执行后的仓位。
-                post_layer_positions = _layer_positions()
-                port_ret, _legs = execution_returns(
-                    pre_layer_positions, post_layer_positions, date, valid)
-                if attribution:
-                    for leg in _legs:
-                        attribution_log["daily_returns"].append(
-                            {"window": wi, **leg})
-                _rsrs = market_timer.get_multiplier(date) if market_timer.enabled else 1.0
-                _cppi_w = cppi_timer.update(nav) if cppi_timer.enabled else 1.0
-                _vt_w = vol_target_timer.update(nav) if vol_target_timer.enabled else 1.0
-                if market_timer.enabled or cppi_timer.enabled or vol_target_timer.enabled:
-                    port_ret *= min(_rsrs, _cppi_w, _vt_w)
-                nav *= (1 + port_ret) * (1 - day_cost)
-                br = bench_ret.get(date, 0.0)
-                if br is None or (isinstance(br, float) and np.isnan(br)):
-                    br = 0.0
-                bench_nav *= (1 + br)
-                nav_series.append({"date": date, "nav": nav})
-                bench_series.append({"date": date, "nav": bench_nav})
+                if not marked:
+                    port_ret, legs = execution_returns(pre_layer_positions, _layer_positions(), date, valid)
+                    mark_day(date, wi, port_ret, day_cost, legs)
                 # (d) 收盘逐层产生信号（各层独立 rebalance_days/走各自 top_n+buffer）
                 _need_current = True
                 for ln, st in lstate.items():
@@ -1838,7 +1899,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                                    "status": "ok", "layered": True})
             continue
         w_nav_start = nav
-        for date in test_dates:
+        for date, marked in active_dates(test_dates, wi):
             day_cost = 0.0
             # Snapshot positions before open execution.  They earn the
             # close-to-open return even if a stop or rebalance sells them at
@@ -1925,35 +1986,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                                            "entry_price": op, "entry_date": date}
                 holdings = new_holdings
                 pending_trade = None
-            # (c) 当日收益：交易前仓位承担隔夜段，交易后仓位承担开盘后段。
-            port_ret, _legs = execution_returns(
-                pre_trade_holdings, holdings, date, valid)
-            if attribution:
-                for leg in _legs:
-                    attribution_log["daily_returns"].append(
-                        {"window": wi, **leg})
-            # CPPI 总仓位缩放：用 t-1 收盘 nav 算 t 日仓位系数 w，缩当日组合收益。
-            # 在 port_ret 层施加（非权重层）：w 缩总仓位，现金占比 (1-w) 收益为 0，
-            # 个股相对权重不变。与 RSRS 的根本差异——CPPI 依赖内生 nav 无法预计算，
-            # 必须逐日实时算且非调仓日也缩仓（否则 21 天里 20 天仓位不受控）。
-            # 无未来函数：nav 在此处是 t-1 收盘值（前一日循环末已更新），update 用 t-1
-            # 算 w_t 喂 t 日 port_ret，与 overlay_cppi.py 的 V[t-1] 口径一致（已校准）。
-            # 默认关闭→update 恒 1.0 零开销，行为逐字不变。
-            # 仓位层总仓位缩放（CPPI + vol-target，同在 port_ret 层逐日施加）。
-            # 两者机制相反：CPPI 看净值水平（cushion）反应性保底，vol-target 看已实现波动率
-            # （σ_target/σ_realized）预防性控风险水平。同时开时取 min（较严减仓胜出，不叠加）。
-            # 各自默认关闭→update 恒 1.0；只一个开时即乘该 w。无未来函数：w 用 t-1 nav 算。
-            _cppi_w = cppi_timer.update(nav) if cppi_timer.enabled else 1.0
-            _vt_w = vol_target_timer.update(nav) if vol_target_timer.enabled else 1.0
-            if cppi_timer.enabled or vol_target_timer.enabled:
-                port_ret *= min(_cppi_w, _vt_w)
-            nav *= (1 + port_ret) * (1 - day_cost)
-            br = bench_ret.get(date, 0.0)
-            if br is None or (isinstance(br, float) and np.isnan(br)):
-                br = 0.0
-            bench_nav *= (1 + br)
-            nav_series.append({"date": date, "nav": nav})
-            bench_series.append({"date": date, "nav": bench_nav})
+            if not marked:
+                port_ret, legs = execution_returns(pre_trade_holdings, holdings, date, valid)
+                mark_day(date, wi, port_ret, day_cost, legs)
             # (d) 收盘产生信号（rebalance_days 控制换仓频率：仅到调仓日或空仓时重算，否则保持持仓）
             if days_since_rebal >= rebalance_days or not holdings:
                 current = {s: df[df["date"] <= date] for s, df in valid.items()
