@@ -1180,6 +1180,11 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     valid = {s: df for s, df in price_dfs.items() if not df.empty}
     all_dates = sorted(set().union(*[set(df["date"]) for df in valid.values()]))
     dates = [d for d in all_dates if start_dt <= d <= pd.Timestamp(bt["end"])]
+    if not dates:
+        raise ValueError(
+            f"{universe} 在预热起点 {start_dt:%Y-%m-%d} 至 {bt['end']} 无可用日线交易日"
+            f"（请求 {len(all_syms)} 只，返回非空行情 {len(valid)} 只）。请核对行情覆盖和起始日期缓存键。"
+        )
     if verbose:
         print(f"总区间: {dates[0].date()} -> {dates[-1].date()}, 共 {len(dates)} 个交易日")
 
