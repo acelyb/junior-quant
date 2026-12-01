@@ -1948,6 +1948,10 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 if market_timer.enabled and new_syms:
                     market_mult = market_timer.get_multiplier(date)
                     new_weights = {s: w * market_mult for s, w in new_weights.items()}
+                if attribution:
+                    # Retain the submitted basket, including orders blocked at the open.
+                    attribution_log.setdefault("rebalance_orders", []).append(
+                        {"date": date, "window": wi, "weights": new_weights.copy()})
                 old_w = {s: info["weight"] for s, info in holdings.items()}
                 buy_amt = sum(new_weights[s] for s in new_syms if s not in old_w)
                 sell_amt = sum(old_w[s] for s in old_w if s not in new_weights)

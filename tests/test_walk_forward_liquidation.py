@@ -85,6 +85,11 @@ class CashWindowTest(unittest.TestCase):
         self.assertEqual(fills, {("A", dates[5], 110.), ("B", dates[8], 84.)})
         c_days = [leg["date"] for leg in result["attribution_log"]["daily_returns"] if leg["symbol"] == "C"]
         self.assertEqual(min(c_days), dates[9])
+        if not layered:
+            orders = {o["date"]: o["weights"] for o in result["attribution_log"]["rebalance_orders"]}
+            self.assertEqual(orders[dates[3]], {"A": 0.5, "B": 0.5})
+            self.assertFalse(set(orders) & set(dates[5:9]))
+            self.assertEqual(orders[dates[9]], {"C": 1.0})
 
 
 if __name__ == "__main__":
