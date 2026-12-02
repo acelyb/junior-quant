@@ -1030,7 +1030,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                      skip_missing: bool = False,
                      valid_min: dict[str, pd.DataFrame] | None = None,
                      persist_nav: str | os.PathLike | None = None,
-                     model_callback=None) -> dict:
+                     model_callback=None, *, reinvest_stop_loss: bool = True) -> dict:
     """
     运行滚动样本外回测。
 
@@ -1053,6 +1053,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         （列: date/nav/bench_nav，升序）。用于回撤控制叠加层（CPPI/vol-target）实验——
         需要主策略真实 nav 序列做底，在它之上仿真叠加层而非重跑回测。默认 None=不落盘，
         行为与改动前逐字一致，所有现有调用零影响。
+    reinvest_stop_loss: 单层开盘成交研究参数。False 时非调仓日的止损净款留至下次调仓；止盈仍补买。
     model_callback: 可选审计回调，ML 窗口训练后以 window/model/feature_names/train_end
         关键字调用。调用方可逐窗落盘，不在结果中累积模型；缺省 None 无额外开销。
     valid_min: 分钟级数据 {symbol: df}，供执行层 open_strength 过滤用。
@@ -1502,6 +1503,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # （lstate[name] = {holdings, pending_trade, days_since_rebal, directed, series_cache}）。
     # 状态跨窗口延续（同 legacy），directed/series_cache 每窗口由 Edit-3 块刷新。聚合走
     # A 分层子组合 w_s=Σ_l δ(l,s)(1/n_layers)/N_l，见测试段分层分支。
+    if layers_enabled and not reinvest_stop_loss:
+        raise ValueError("止损留现金对照仅支持单层执行")
     if layers_enabled:
         lstate: dict[str, dict] = {ln: {"holdings": {}, "pending_trade": None,
                                         "days_since_rebal": 0,
@@ -1948,7 +1951,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                     attribution_log.setdefault("rebalance_orders", []).append(
                         {"date": date, "window": wi, "weights": new_weights.copy()})
             holdings, deferred_sales, fills, day_cost, rejected = execute_stock_open(
-                pre_trade_holdings, new_weights, deferred_sales, date, valid, risk, cost_buy, cost_sell)
+                pre_trade_holdings, new_weights, deferred_sales, date, valid, risk, cost_buy, cost_sell,
+                reinvest_stop_loss=reinvest_stop_loss)
             rejected_sells += rejected["sell"]
             rejected_buys += rejected["buy"]
             total_cost += day_cost

@@ -117,7 +117,8 @@ def vol_relative_weights(
     return {s: target_w * mults[s] / avg_mult for s in syms}
 
 
-def execute_stock_open(holdings, target, deferred_sales, date, prices, risk, buy_fee, sell_fee):
+def execute_stock_open(holdings, target, deferred_sales, date, prices, risk, buy_fee, sell_fee,
+                       *, reinvest_stop_loss=True):
     """Execute a single-layer open. Fill amounts use pre-fee open NAV as numeraire.
 
     A new target supersedes outstanding reductions. Between baskets only those
@@ -148,7 +149,7 @@ def execute_stock_open(holdings, target, deferred_sales, date, prices, risk, buy
         return price
 
     blocked_stops = set()
-    stop_sales = 0.
+    reinvestable_sales = 0.
     sold = 0.
     for symbol, position in holdings.items():
         weight = position["weight"]
@@ -172,8 +173,8 @@ def execute_stock_open(holdings, target, deferred_sales, date, prices, risk, buy
             positions[symbol]["weight"] = desired
         fills.append((symbol, "sell", quantity, price, reason or "passive"))
         sold += quantity
-        if reason:
-            stop_sales += quantity
+        if reason == "take_profit" or (reason == "stop_loss" and reinvest_stop_loss):
+            reinvestable_sales += quantity
 
     held = sum(p["weight"] for p in positions.values())
     sell_cost = sold * sell_fee
@@ -184,7 +185,7 @@ def execute_stock_open(holdings, target, deferred_sales, date, prices, risk, buy
         increases = {s: w - positions.get(s, {}).get("weight", 0.) for s, w in target.items()}
         budget = min(cash / (1. + buy_fee), max(0., sum(target.values()) - held))
     else:
-        budget = min(cash, stop_sales * (1. - sell_fee)) / (1. + buy_fee)
+        budget = min(cash, reinvestable_sales * (1. - sell_fee)) / (1. + buy_fee)
         increases = {s: p["weight"] for s, p in positions.items()
                      if budget > 0 and s not in reductions}
 
