@@ -66,9 +66,9 @@ class StockOpenTest(unittest.TestCase):
                   for s, op in (("loss", 94.), ("profit", 106.), ("hold", 100.))}
         book = {s: {"weight": .2, "entry_date": dates[0], "entry_price": 100.} for s in prices}
         risk = RiskManager(stop_loss=.05, take_profit=.05)
-        def run(reinvest, target=None):
+        def run(reinvest, target=None, reinvest_profit=True):
             return execute_stock_open(book, target, {}, dates[1], prices, risk, .001, .002,
-                                      reinvest_stop_loss=reinvest)
+                                      reinvest_stop_loss=reinvest, reinvest_take_profit=reinvest_profit)
         for reinvest, proceeds in ((True, .4), (False, .2)):
             positions, _, fills, fee, _ = run(reinvest)
             self.assertEqual([(side, reason) for _,side,_,_,reason in fills],
@@ -76,7 +76,10 @@ class StockOpenTest(unittest.TestCase):
             self.assertAlmostEqual(fills[-1][2] * 1.001, proceeds * .998)
             cash = (1 - positions["hold"]["weight"]) * (1 - fee)
             self.assertAlmostEqual(cash, .4 + (.4 - proceeds) * .998)
-        self.assertEqual(run(True, {"hold": 1.}), run(False, {"hold": 1.}))
+        both_cash, _, fills, fee, _ = run(False, reinvest_profit=False)
+        self.assertTrue(all(side == "sell" for _, side, *_ in fills))
+        self.assertAlmostEqual((1 - both_cash["hold"]["weight"]) * (1 - fee), .4 + .4 * .998)
+        self.assertEqual(run(True, {"hold": 1.}), run(False, {"hold": 1.}, False))
 
     def test_locked_existing_position_and_superseded_sale(self):
         dates = pd.bdate_range("2020-01-02", periods=3)

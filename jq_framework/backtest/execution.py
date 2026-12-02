@@ -118,7 +118,7 @@ def vol_relative_weights(
 
 
 def execute_stock_open(holdings, target, deferred_sales, date, prices, risk, buy_fee, sell_fee,
-                       *, reinvest_stop_loss=True):
+                       *, reinvest_stop_loss=True, reinvest_take_profit=True):
     """Execute a single-layer open. Fill amounts use pre-fee open NAV as numeraire.
 
     A new target supersedes outstanding reductions. Between baskets only those
@@ -173,7 +173,8 @@ def execute_stock_open(holdings, target, deferred_sales, date, prices, risk, buy
             positions[symbol]["weight"] = desired
         fills.append((symbol, "sell", quantity, price, reason or "passive"))
         sold += quantity
-        if reason == "take_profit" or (reason == "stop_loss" and reinvest_stop_loss):
+        if ((reason == "take_profit" and reinvest_take_profit)
+                or (reason == "stop_loss" and reinvest_stop_loss)):
             reinvestable_sales += quantity
 
     held = sum(p["weight"] for p in positions.values())
