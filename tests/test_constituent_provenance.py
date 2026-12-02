@@ -68,6 +68,20 @@ class ConstituentProvenanceTest(unittest.TestCase):
         }
         validate_constituent_provenance(metadata, require_point_in_time=False)
 
+    def test_pit_refusal_gives_executable_exit_not_dead_end(self):
+        # P1-8：报错必须如实说明当前不支持，并给关闭键出口；
+        # 不得引导"攒快照/导日期表"（做了也无法通过门禁的无效操作）。
+        metadata = {
+            "selection": {"point_in_time": True, "point_in_time_supported": False},
+            "benchmark": {"point_in_time": True, "point_in_time_supported": False},
+        }
+        with self.assertRaises(ValueError) as ctx:
+            validate_constituent_provenance(metadata, require_point_in_time=True)
+        msg = str(ctx.exception)
+        self.assertIn("require_point_in_time=false", msg)
+        self.assertIn("不支持 PIT", msg)
+        self.assertNotIn("请先积累", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

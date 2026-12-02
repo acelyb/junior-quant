@@ -23,6 +23,14 @@ import pandas as pd
 #   _load_config / _cache_path / _need_refresh / _atomic_write_parquet / DataFetchError
 from .fetcher import (
     _append_daily_increment,
+    _bridge_adjusted_increment,
+    _accept_source_revisions,
+    _revisions_allowed,
+    _record_bridge,
+    _record_revisions,
+    _classify_fetch_error,
+    _write_failure_manifest,
+    _check_batch_coverage,
     DataFetchError,
     _load_config,
     _cache_path,
@@ -118,9 +126,9 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
 
     滚动窗口增量策略（区别于日线三段式，新浪分钟源无 start/end 参数）：
     - 有效期内（minute_max_cache_days）：直接读缓存，不碰网络（最快路径）
-    - 过期且有缓存：拉最新 1970 bar 全窗口；重叠 bar 必须逐字段一致，随后只追加
-      缓存最大时间之后的新 bar。重叠值变化直接 fail-loud，避免滚动源静默覆盖历史。
-    - 无缓存：拉 1970 bar → 原子写
+    - 过期且有缓存：拉最新 1970 bar 全窗口；重叠 bar 三级校验（恒等→稳定比例
+      桥接→受控修订），失败降级返回缓存 + WARN，绝不覆盖孤本历史。
+    - 无缓存：拉 1970 bar → 原子写（全量路径仅冷启动）
     无 full_refresh 全量重拉路径（分钟历史就 ~2 月，无"全量"概念；min_full_refresh_days
     设 >1 年实际永不触发）。
 
@@ -151,41 +159,73 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
 
     # read_only：严格 cache-only。命中则读，跳过一切过期/增量/写逻辑；未命中直接失败，
     # 不允许在只读回测期间联网或写入分钟缓存。
-    if read_only:
+    if read_only or cfg.get("strict_cache"):
         if path.exists():
             return pd.read_parquet(path)
         raise _snapshot.StrictCacheMiss(
-            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 "
+            f"python scripts/prewarm_cache.py --minute --minute-freq {freq} --minute-adjust '{adjust}' 预热后重跑）")
 
     # 1) 快路径：缓存未过期，直接读
     if not _need_refresh(path, max_days):
         return pd.read_parquet(path)
 
-    # 2) 滚动窗口合并路径：有缓存 → 拉最新窗口 → concat 去重 → 原子写
+    # 2) 滚动窗口合并路径：有缓存 → 拉最新窗口 → 三级校验接入 → 原子写。
+    #    分钟源只给最新 ~1970 bar（约 2 月滚动窗），缓存里更早的历史是孤本：
+    #    **任何失败都绝不整体覆盖**（原全量兜底会把 2 月前的累积历史截断，P0-3），
+    #    失败一律降级返回缓存 + WARN（护栏留在写路径，读路径可用）。
     if path.exists():
+        cached = None  # 先置位：read_parquet 自身失败（损坏文件）时 except 不得引用未绑定变量
         try:
             cached = pd.read_parquet(path)
             new = _fetch_throttled()
             if new is not None and not new.empty:
+                _rev = None
                 if cached is not None and not cached.empty:
                     merged, reason = _append_daily_increment(cached, new)
+                    bridge_meta = None
                     if merged is None:
-                        raise DataFetchError(
-                            f"分钟缓存重叠数据变化，拒绝覆盖历史: {path.name} ({reason})")
+                        # qfq/hfq 分钟除息重锚与日线同理：稳定比例 → 桥接旧历史
+                        merged, bridge_meta = _bridge_adjusted_increment(
+                            cached, new, adjust)
+                    if merged is None and _revisions_allowed(cfg):
+                        merged, _rev = _accept_source_revisions(
+                            cached, new, key, cache_dir)
+                    if merged is None:
+                        print(f"[WARN] 分钟增量校验失败，降级返回缓存: {path.name} ({reason})；"
+                              f"受控处理: python scripts/cache_reconcile.py --key {key}",
+                              flush=True)
+                        path.touch()
+                        return cached
                 else:
                     merged = new
+                    bridge_meta = None
                 _atomic_write_parquet(path, merged)
+                if bridge_meta is not None:
+                    _record_bridge(cache_dir, key, bridge_meta)
+                if _rev:
+                    _record_revisions(cache_dir, key, _rev)
                 return merged
             # 新窗口为空（非交易时段等），刷新 mtime 标记本次检查过
             path.touch()
             return cached
-        except DataFetchError:
-            raise
-        except Exception:
-            # 合并失败回退全量拉取，保证不因增量逻辑中断
-            pass
+        except Exception as e:
+            # 网络/限流/解析失败（含源返回空）：降级返回缓存，不中断回测。
+            # 原 except DataFetchError: raise + 落全量覆盖，既崩回测又截孤本。
+            if cached is None:
+                # 缓存文件自身损坏且无可用副本：fail-loud 带恢复出口（绝不静默覆盖，
+                # 损坏文件可能仍可人工修复；复审 A-P2-2 原在此 UnboundLocalError）
+                raise DataFetchError(
+                    f"分钟缓存损坏且无法读取: {path.name}: {str(e)[:80]}。"
+                    f"修复：从快照恢复该文件（python scripts/cache_reconcile.py --key {key} 先诊断；"
+                    f"快照目录见 QUANT_SNAPSHOTS_ROOT），或移走损坏文件后重跑冷启动预热 "
+                    f"python scripts/prewarm_cache.py --minute（孤本历史会丢失，仅最后手段）") from e
+            print(f"[WARN] 分钟增量拉取失败，降级返回缓存: {path.name}: {str(e)[:80]}",
+                  flush=True)
+            path.touch()
+            return cached
 
-    # 3) 全量路径：无缓存 / 合并失败兜底
+    # 3) 全量路径：**仅无缓存时**直写（冷启动）。有缓存的兜底在上面已闭环。
     df = _fetch_throttled()
     _atomic_write_parquet(path, df)
     return df
@@ -216,6 +256,7 @@ def get_batch_minute(symbols: list[str], freq: str = "5", adjust: str = "qfq",
     out = {}
     n = len(symbols)
     done = 0
+    failures: list[tuple[str, str, str]] = []
 
     def _one(sym: str) -> tuple[str, pd.DataFrame]:
         try:
@@ -225,6 +266,7 @@ def get_batch_minute(symbols: list[str], freq: str = "5", adjust: str = "qfq",
         except Exception as e:
             if progress:
                 print(f"  {sym} 失败: {str(e)[:60]}")
+            failures.append((sym, str(e)[:200], _classify_fetch_error(e)))
             return sym, pd.DataFrame()
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -235,6 +277,15 @@ def get_batch_minute(symbols: list[str], freq: str = "5", adjust: str = "qfq",
             done += 1
             if progress and (done % 100 == 0 or done == n):
                 print(f"  [{done}/{n}] 已处理...")
+    if failures:
+        mf = _write_failure_manifest("minute", failures)
+        if progress:
+            print(f"[WARN] 分钟 {len(failures)}/{n} 只拉取失败（盘中过滤对这些标的"
+                  f"静默放行）→ 明细 {mf or '落盘失败'}", flush=True)
+    # Phase 6 覆盖率红线：分钟批量失败超阈值 → 盘中过滤层大面积失效，结果不可采信
+    _check_batch_coverage("分钟", out, failures, cfg,
+                          f"python scripts/prewarm_cache.py --minute --minute-freq {freq} --minute-adjust '{adjust}'",
+                          progress=progress)
     # 键序确定性（2026-10-13，已知口径偏差 §10）：返回按输入 symbols 序重排
     # （与 fetcher.get_batch_daily 同修，切断完成序随机键序）。
     return {sym: out[sym] for sym in symbols}

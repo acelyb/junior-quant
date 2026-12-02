@@ -87,6 +87,9 @@ def main() -> None:
                                     - pd.Timedelta(days=int(252 * 1.6)))[:10],
                 "universe": args.universe,
                 "benchmark": args.universe,
+                # P1-13：审计 artifact 显式记录中性化开关（此路径不经
+                # build_production_factors，进程内上下文不可用）
+                "industry_neutral": bool(mf.get("industry_neutral", False)),
                 "n_features": len(feature_names),
                 "factor_specs": _factor_spec_list(cfg),
             }
@@ -104,8 +107,23 @@ def main() -> None:
         daily = (wf.get("attribution_log") or {}).get("daily_returns", [])
         as_of = args.as_of or _default_as_of(selections, daily)
         if as_of not in selections:
-            raise SystemExit(f"as_of={as_of} 不在回测调仓日中，可选范围: "
-                             f"{sorted(selections)[0]}..{sorted(selections)[-1]}")
+            # P1-9：键可能是 'YYYY-MM-DD 00:00:00'（str(Timestamp)），用户传
+            # 'YYYY-MM-DD' 会精确匹配失败 → 按日历日归一化匹配，消除格式死路。
+            # 复审 C-P2-9：非法日期干净 SystemExit；多匹配列出候选。
+            try:
+                norm = str(pd.Timestamp(as_of).date())
+            except (ValueError, TypeError):
+                raise SystemExit(
+                    f"as_of={as_of!r} 不是合法日期（格式 YYYY-MM-DD）；可选范围: "
+                    f"{sorted(selections)[0]}..{sorted(selections)[-1]}")
+            cand = [k for k in selections if str(pd.Timestamp(k).date()) == norm]
+            if len(cand) == 1:
+                as_of = cand[0]
+            elif len(cand) > 1:
+                raise SystemExit(f"as_of={as_of} 匹配到多个调仓日键: {cand}；请逐字传入其一")
+            else:
+                raise SystemExit(f"as_of={as_of} 不在回测调仓日中，可选范围: "
+                                 f"{sorted(selections)[0]}..{sorted(selections)[-1]}")
         ref = selections[as_of]
         window = int(ref["window"])
         model_dir = model_dirs.get(window)
@@ -160,6 +178,8 @@ def main() -> None:
             "max_abs_weight_diff": max((abs(x) for x in weight_diff.values()),
                                         default=0.0),
             "weight_diff": weight_diff,
+            # 复审 B-P2-4：因子数据降级/覆盖率进审计 JSON（降级可能是差异根因）
+            "factor_data_diag": signal.get("factor_data_diag"),
         }
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
 

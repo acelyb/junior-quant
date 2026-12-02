@@ -30,7 +30,8 @@ import yaml
 from jq_framework.data.fetchers.fetcher import get_index_constituents, get_batch_daily
 from jq_framework.factors.composite import composite_score, select_portfolio
 from jq_framework.factors.composite_ml import composite_score_ml
-from jq_framework.backtest.limits import board_limit_fraction, is_tradeable
+from jq_framework.backtest.limits import is_tradeable, close_limit_up
+from jq_framework.backtest.execution import vol_relative_weights
 from jq_framework.risk.manager import RiskManager
 from jq_framework.signals.ml_model_store import (
     resolve_serving_universe, build_production_factors, load_model_artifact,
@@ -70,6 +71,12 @@ def _position_status(symbol: str, df: pd.DataFrame, position: dict | None,
     The signal is generated after the close, while the backtest checks stops at
     the next open.  A triggered status therefore means "review at next open";
     it never claims that a sell has already executed.
+
+    P1-5：风险 API 是严格 ``< date``（决策发生在 date 开盘）。回测在 T+1 开盘
+    检查止损 → vol/peak 含到 T 收盘；这里传 T+1（下一日历日）把 as-of 行纳入。
+    复审 B-P2-1：``_hold_days`` 例外地用 ``<= date``（含执行日当行）——回测 df
+    含 T+1 行而信号 df 止于 T，直接传 T+1 仍少算一天。补一行合成 T+1 行对齐
+    天数；vol/peak 严格 ``< date`` 不受该行影响，无前视引入。
     """
     last = df.iloc[-1] if df is not None and not df.empty else None
     out = {"symbol": symbol, "status": "cannot_compute", "action": "hold",
@@ -90,11 +97,18 @@ def _position_status(symbol: str, df: pd.DataFrame, position: dict | None,
     out["entry_price"] = entry
     out["entry_date"] = str(entry_date) if entry_date is not None else None
     out["pnl"] = out["last_close"] / entry - 1.0
+    review_date = pd.Timestamp(last["date"]) + pd.Timedelta(days=1)
+    # 合成 T+1 行（close=T 收盘，仅满足 _hold_days 的 <= 计数）：与引擎含执行日
+    # 行的 df 同口径。open 用 T 收盘近似（与 _decide_exit 的 open_price 传参一致）。
+    df_exec = pd.concat(
+        [df, pd.DataFrame([{"date": review_date, "open": float(last["close"]),
+                            "close": float(last["close"])}])],
+        ignore_index=True)
     try:
-        vol = risk._rolling_vol(df, last["date"]) if risk.stop_loss_mode == "vol" else None
-        hold_days = risk._hold_days(df, last["date"], entry_date) if risk.stop_loss_mode == "vol" else 1
+        vol = risk._rolling_vol(df_exec, review_date) if risk.stop_loss_mode == "vol" else None
+        hold_days = risk._hold_days(df_exec, review_date, entry_date) if risk.stop_loss_mode == "vol" else 1
         out["stop_threshold"] = risk._stop_threshold(vol, hold_days)
-        reason = risk._decide_exit(df, last["date"], out["last_close"], entry, entry_date)
+        reason = risk._decide_exit(df_exec, review_date, out["last_close"], entry, entry_date)
     except Exception as exc:
         out["data_status"] = f"calculation_error:{exc}"
         return out
@@ -116,15 +130,11 @@ def _signal_weights(target: list[str], price_dfs: dict[str, pd.DataFrame],
     """
     if not target:
         return {}
-    mults = {}
     weight_date = pd.Timestamp(as_of) + pd.Timedelta(days=1)
-    for sym in target:
-        try:
-            mults[sym] = risk.vol_weight_multiplier(sym, weight_date, price_dfs)
-        except Exception:
-            mults[sym] = 1.0
-    total = sum(v for v in mults.values() if v > 0) or float(len(target))
-    return {s: float(max(mults.get(s, 1.0), 0.0) / total) for s in target}
+    # P1-10：公式收进 execution.vol_relative_weights（与两回测引擎共享唯一实现）。
+    # 信号侧异常政策显式声明：单票失败退化为等权乘数 1.0（日报不因单票缺口拒出）。
+    return vol_relative_weights(target, weight_date, price_dfs, risk,
+                                fallback_on_error=1.0)
 
 
 def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
@@ -182,12 +192,17 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
         price_dfs = {s: d for s, d in price_dfs.items() if not d.empty}
 
     # 因子装配：与回测同源（load → aug[ml] → 行业中性化 → 基本面注入），两分支共用
+    # P1-12：diag 外带基本面覆盖率/降级标注，surfaced 进结果（降级不再无迹可查）
+    factor_diag: dict = {}
     factors = build_production_factors(cfg, syms=list(price_dfs.keys()),
-                                       verbose=verbose, read_only=read_only)
+                                       verbose=verbose, read_only=read_only,
+                                       diag=factor_diag)
 
     result = {"weighting": weighting, "universe": universe,
               "as_of": str(pd.Timestamp(as_of).date()) if as_of is not None else None,
               "data_start": str(fetch_start)}
+    if factor_diag:
+        result["factor_data_diag"] = factor_diag
     if weighting == "ml":
         # ML 分支：加载持久化 artifact（契约校验 + 新鲜度红线均 fail-loud，见 ml_model_store）
         dates = sorted(set().union(*[set(df["date"]) for df in price_dfs.values()]))
@@ -237,6 +252,25 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
     lookback = int(risk_cfg.get("lookback", 20) or 20)
     ref_prices: dict[str, dict] = {}
     limit_up: set[str] = set()
+    # P1-11 相邻交易日检查：iloc[-2] 是"上一可用行"不是"上一交易日"——停牌股
+    # 复牌后 iloc[-2] 可能是数周前，跨期涨幅会把复牌补涨误判成涨停（假封死）。
+    # 用截面众数确定市场上一交易日：末行=as_of 的股票们，其 iloc[-2] 的众数
+    # 即市场昨交易日；个股 iloc[-2] 与之不符 = 停牌缺口 → 跳过涨停判定。
+    _last_dates = [df["date"].iloc[-1] for df in price_dfs.values()
+                   if df is not None and not df.empty]
+    _as_of_date = max(_last_dates) if _last_dates else None
+    _prev_votes = [df["date"].iloc[-2] for df in price_dfs.values()
+                   if df is not None and len(df) >= 2
+                   and df["date"].iloc[-1] == _as_of_date]
+    # 复审 B-P2-2：众数平票时 mode().iloc[0] 取的是**最小**日期（更旧的那天），
+    # 会把市场昨日定错 → 涨停邻接判定失真。平票取最大（最新）日期，且要求
+    # ≥2 票——单票独证不足以定义市场日历，宁可不判（保守放行标注）。
+    market_prev = None
+    if _prev_votes:
+        _counts = pd.Series(_prev_votes).value_counts()
+        _top = int(_counts.max())
+        if _top >= 2:
+            market_prev = _counts[_counts == _top].index.max()
     for s, df in price_dfs.items():
         if df is None or df.empty:
             continue
@@ -250,14 +284,12 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
             sigma = float(rets.std())
             if sigma > 0 and pd.notna(sigma):
                 ref_prices[s]["est_stop"] = close * (1 - k_vol * sigma * (min_days ** 0.5))
-        if len(df) >= 2:
-            prev_close = float(df["close"].iloc[-2])
-            if prev_close > 0:
-                chg = close / prev_close - 1
-                # 收盘提示保留原有的 0.5 个百分点容差，板块幅度按该行情日期取值。
-                thr = board_limit_fraction(s, last["date"]) - 0.005
-                if chg >= thr:
-                    limit_up.add(s)
+        if (len(df) >= 2 and market_prev is not None
+                and last["date"] == _as_of_date
+                and df["date"].iloc[-2] == market_prev):
+            # 阈值与执行侧 is_tradeable 收敛（limits.close_limit_up，含 301 板）
+            if close_limit_up(s, close, float(df["close"].iloc[-2]), last["date"]):
+                limit_up.add(s)
 
     as_of = max((pd.Timestamp(df["date"].iloc[-1]) for df in price_dfs.values()),
                 default=None)
@@ -394,6 +426,18 @@ def format_report(result: dict, universe: str,
         lines.append("\n权重与可交易性边界:")
         lines.append(f"  权重基础={ws['basis']}；组合目标波动={ws['portfolio_target_vol']}；"
                      f"分钟过滤={ws['minute_filters']}；次日开盘={ws['next_open']}")
+    # 复审 B-P2-4：因子数据诊断必须进日报——降级只留在 JSON 里，读报告的人
+    # 看到的仍是"表面正常"的信号。
+    fd = result.get("factor_data_diag") or {}
+    if fd:
+        lines.append("\n因子数据诊断:")
+        fc = fd.get("fundamental_coverage")
+        if fc:
+            lines.append(f"  基本面覆盖 {fc['ok']}/{fc['n']}={fc['coverage']:.1%}"
+                         f"（红线 {fc['threshold']:.0%}）")
+        if fd.get("degraded"):
+            for r in (fd.get("reasons") or [fd.get("reason")]):
+                lines.append(f"  ⚠ 降级: {r}")
     lines.append("=" * 55)
     return "\n".join(lines)
 

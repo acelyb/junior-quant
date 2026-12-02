@@ -17,11 +17,16 @@ ML 合成分支（LightGBM）—— 线性合成的并行 opt-in 路径，非替
 """
 from __future__ import annotations
 
+import sys
 import warnings
 import numpy as np
 import pandas as pd
 
 from jq_framework.factors.base import FactorBase
+
+# P1-12 留痕：整列 NaN→0 填充是降级事件（基本面/数据缺失），不是普通均值插补。
+# 每特征每进程只 WARN 一次——回测热路径逐调仓日调用，逐次打印会刷屏。
+_ZERO_FILL_WARNED: set[str] = set()
 
 
 def _build_feature_matrix(price_dfs: dict[str, pd.DataFrame],
@@ -68,6 +73,11 @@ def _build_feature_matrix(price_dfs: dict[str, pd.DataFrame],
             col_mean = np.nanmean(vals)
         if np.isnan(col_mean):
             col_mean = 0.0
+            if nm not in _ZERO_FILL_WARNED:
+                _ZERO_FILL_WARNED.add(nm)
+                print(f"[FEATURE DEGRADED] 特征 {nm} 截面全 NaN → 0 填充"
+                      f"（基本面/数据缺失），模型在该特征上无信息仍照常打分",
+                      file=sys.stderr, flush=True)
         vals = np.where(np.isnan(vals), col_mean, vals)
         X[:, name_to_col[nm]] = vals
     return X, syms

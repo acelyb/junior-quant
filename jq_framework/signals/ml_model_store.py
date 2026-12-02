@@ -10,7 +10,7 @@ config weighting=ml 后，walk_forward 每窗口现场训练 LightGBM，而 sign
       meta.json    训练契约：horizon/feature_names/factor_specs/训练窗/universe/diag
 
 train/serve 零偏斜的保证（三层）：
-  1. 训练器（scripts/train_ml_daily.py）直接复用 walk_forward._train_ml_model +
+  1. 训练器（private/experiments/train_ml_daily.py）直接复用 walk_forward._train_ml_model +
      _build_series_caches，不重写任何特征工程/训练逻辑；
   2. 服务侧 build_production_factors 逐字镜像 walk_forward.py L666-722 的因子装配
      （load_factor → ml.augmented_factors 展开 → industry_neutral → 基本面注入），
@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime
@@ -140,17 +141,60 @@ def _canonical(specs: list[dict]) -> list[str]:
                        sort_keys=True, ensure_ascii=False) for s in specs]
 
 
+def _injection_degraded(what: str, err, cfg: dict, read_only: bool,
+                        diag: dict | None, prewarm_flag: str, detail: str = "",
+                        accept_hint: str | None = None):
+    """P1-12：注入失败/覆盖不足的统一出口——绝不静默。
+
+    生产路径（read_only=False）fail-loud：基本面/行业数据缺失时特征列会被
+    均值/0 填充，模型照常出分但已退化成纯价量模型，日报表面正常（实测
+    value_ep 全 0 仍出分）。退出命令 = prewarm 对应缓存后重跑（C 类出口）；
+    源确实无数据（新股无财报等）可显式调低 data.min_fundamental_coverage
+    （0=接受降级，D 类出口），降级仍留痕。
+    read_only（审计/回放）路径降级+WARN+diag 标注：回测侧同款吞异常，两边
+    同退化才可比；单边 fail 会把合法审计变成死路。
+    """
+    hint = accept_hint or ("源确实无数据时显式调低 data.min_fundamental_coverage"
+                           "（0=接受降级，留痕）")
+    msg = (f"{what}：{detail or err}。特征值语义与训练时不再一致，模型照常出分但已降级。"
+           f"修复：运行 python scripts/prewarm_cache.py {prewarm_flag} 预热后重跑；{hint}")
+    if diag is not None:
+        diag["degraded"] = True
+        # 复审 B-P2-5：多重降级不得互相覆盖——reasons 累积全量，reason 保留最后一条
+        # （兼容既有读取方）。
+        diag.setdefault("reasons", []).append(f"{what}: {detail or err}")
+        diag["reason"] = f"{what}: {detail or err}"
+    if read_only:
+        print(f"[ML-SERVING WARN] {msg}（read_only 降级继续，已标注 diag）",
+              file=sys.stderr, flush=True)
+    else:
+        _fail(msg)
+
+
 def build_production_factors(cfg: dict, syms: list[str] | None = None,
-                             verbose: bool = False, read_only: bool = False) -> list[tuple]:
+                             verbose: bool = False, read_only: bool = False,
+                             diag: dict | None = None) -> list[tuple]:
     """生产因子装配（镜像 walk_forward.py L666-722，train/serve 零偏斜的核心）。
 
     load_factor → aug 展开（weighting=ml 且配置时）→ 行业中性化 → 基本面注入。
     行业/基本面注入与 weighting 无关（回测两分支同装配）——daily_portfolio 的 static
     路径也走本函数，顺带修复审计#5"信号侧行业中性化/基本面注入缺失"断层。
     返回 [(factor_instance, weight)]，与 walk_forward 的 factors 同构。
-    syms: 基本面注入的标的清单（None 时用调用方已加载的价格池键）。
+    syms: 基本面注入的标的清单。**必须显式传**（复审 C-P2-8）：None/空列表时
+        基本面注入为空、覆盖率门按 n=0 跳过——含基本面因子的调用方不传池
+        会静默产出全空基本面特征（此处打 WARN 留痕，不替你猜池）。
+    diag: 可选外带字典，写入基本面覆盖率与降级标注（P1-12 留痕，调用方 surfaced 进结果）。
+
+    失败政策与 walk_forward 受控复制段的**有意分歧**（特征语义不变，仅出口不同）：
+    训练侧吞异常由 ic_redline 兜底；服务侧注入失败/覆盖不足 fail-loud（P1-12），
+    read_only 降级+留痕。数据齐全时两侧装配逐字一致。
     """
     mf = cfg["multifactor"]
+    # 先按"未中性化"置位，行业映射注入成功后才改 True（复审 B-P1-1）：
+    # 上下文记录实际装配结果，read_only 降级时 meta 如实记 False，
+    # 加载门 1c 会拒绝"未中性化模型 + 中性化 config"的偏斜组合。
+    if diag is not None:
+        diag["industry_neutral"] = False
     factors = [(load_factor(spec), spec.get("weight", 1.0))
                for spec in _production_factor_specs(cfg)]
 
@@ -161,15 +205,31 @@ def build_production_factors(cfg: dict, syms: list[str] | None = None,
             print("拉取申万一级行业映射（用于行业中性化）...")
         try:
             industry_map = get_stock_industry_map(read_only=read_only)
+            if not industry_map:
+                raise ValueError("行业映射为空")
             for factor, _ in factors:
                 factor.industry_neutral = True
                 factor.set_industry_map(industry_map)
+            if diag is not None:
+                diag["industry_neutral"] = True
         except Exception as e:
-            if verbose:
-                print(f"  行业映射拉取失败，跳过中性化: {e}")
+            for factor, _ in factors:
+                factor.industry_neutral = False
+            _injection_degraded("行业映射拉取失败，中性化被跳过", e, cfg, read_only,
+                                diag, "--industry",
+                                accept_hint="行业源确实不可用时显式关闭 "
+                                            "multifactor.industry_neutral=false（接受非中性化，留痕），"
+                                            "关闭后须重训 python private/experiments/train_ml_daily.py"
+                                            "——旧 artifact 的中性化契约与新 config 不一致，"
+                                            "加载门会拒绝（只改 config 不重训是死循环）")
 
     # 基本面因子数据注入（镜像 L708-722）
     has_fund = any(getattr(f, "is_fundamental", False) for f, _ in factors)
+    if has_fund and not syms:
+        print("[ML-SERVING WARN] 含基本面因子但未传 syms：基本面注入为空、覆盖率门跳过，"
+              "基本面特征将全空（调用方应显式传标的池）", file=sys.stderr, flush=True)
+        if diag is not None:
+            diag.setdefault("reasons", []).append("基本面注入缺 syms：特征全空")
     if has_fund:
         from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
         if verbose:
@@ -178,12 +238,27 @@ def build_production_factors(cfg: dict, syms: list[str] | None = None,
             fund_data = build_fundamental_data(syms or [], progress=verbose, read_only=read_only)
             for factor, _ in factors:
                 factor.set_fundamental_data(fund_data)
+            ok = sum(1 for v in fund_data.values() if v is not None and not v.empty)
+            n = len(syms or [])
             if verbose:
-                ok = sum(1 for v in fund_data.values() if v is not None and not v.empty)
-                print(f"  基本面数据: {ok}/{len(syms or [])} 只股票就绪")
+                print(f"  基本面数据: {ok}/{n} 只股票就绪")
+            # P1-12 覆盖率红线：build_fundamental_data 单只失败按设计返回空 df
+            # （连异常都不抛），原实现只在 verbose 打一行计数——空数据日常态性
+            # 静默退化。阈值 data.min_fundamental_coverage（缺省 0.95，0=关闭）。
+            threshold = float((cfg.get("data", {}) or {}).get("min_fundamental_coverage", 0.95))
+            cov = ok / n if n else 1.0
+            if diag is not None:
+                diag["fundamental_coverage"] = {"ok": ok, "n": n,
+                                                "coverage": round(cov, 4),
+                                                "threshold": threshold}
+            if n and threshold > 0 and cov < threshold:
+                _injection_degraded("基本面数据覆盖不足", None, cfg, read_only, diag,
+                                    "--fundamental",
+                                    detail=f"{ok}/{n}={cov:.1%} < 红线 {threshold:.0%}"
+                                           f"（data.min_fundamental_coverage）")
         except Exception as e:
-            if verbose:
-                print(f"  基本面数据拉取失败，基本面因子将返回 None: {e}")
+            _injection_degraded("基本面数据拉取失败，基本面因子将返回 None", e, cfg,
+                                read_only, diag, "--fundamental")
     return factors
 
 
@@ -194,13 +269,25 @@ def _artifact_root(models_dir) -> Path:
 
 
 def latest_artifact_dir(models_dir: str, horizon: int) -> Path | None:
-    """最新 artifact 目录（按 data_end 日期命名的字典序）。无则 None。"""
+    """最新 artifact 目录（按 data_end 日期取最新，同日多训取时间戳后缀最大者）。
+
+    不能按全名字典序（复审 C-P2-7 连带）：同日重训目录带 `_时间戳` 后缀，
+    '_' 的字典序大于数字 → ml_h10_20261126_<stamp> 会排在 ml_h10_20261127
+    之后，旧日期反被当"最新"。先按 8 位日期、再按全名排序。
+    """
     root = _artifact_root(models_dir)
     if not root.exists():
         return None
     prefix = f"ml_h{int(horizon)}_"
-    cands = sorted(d for d in root.iterdir() if d.is_dir() and d.name.startswith(prefix))
-    return cands[-1] if cands else None
+    cands = [d for d in root.iterdir() if d.is_dir() and d.name.startswith(prefix)]
+    if not cands:
+        return None
+
+    def _key(d: Path):
+        m = re.match(rf"{re.escape(prefix)}(\d{{8}})", d.name)
+        return (m.group(1) if m else "", d.name)
+
+    return sorted(cands, key=_key)[-1]
 
 
 def save_model_artifact(model, feature_names: list[str], meta: dict,
@@ -270,7 +357,7 @@ def load_model_artifact(cfg: dict, available_dates=None,
     d = latest_artifact_dir(models_dir, horizon)
     if d is None:
         _fail(f"无 ML artifact（{models_dir} 下无 ml_h{horizon}_* 目录）——"
-              f"先跑 python scripts/train_ml_daily.py 训练落盘，weighting=ml 的每日信号"
+              f"先跑 python private/experiments/train_ml_daily.py 训练落盘，weighting=ml 的每日信号"
               f"不接受无模型静默降级。")
     meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
     if as_of is not None and pd.Timestamp(meta["data_end"]) > pd.Timestamp(as_of):
@@ -292,7 +379,36 @@ def load_model_artifact(cfg: dict, available_dates=None,
         n_cur, n_old = len(cur), len(meta.get("factor_specs", []))
         _fail(f"因子装配契约已变（当前 {n_cur} 项 vs artifact {n_old} 项）——config 因子集/"
               f"augmented_factors 与模型训练时不一致，旧模型对新特征打分会静默错位。"
-              f"请重跑 scripts/train_ml_daily.py；artifact={d.name}")
+              f"请重跑 private/experiments/train_ml_daily.py；artifact={d.name}")
+
+    # 契约校验 1b：universe 一致性（P1-13）。训练池≠服务池时截面分布已变，
+    # 旧模型对新池打分会静默错位——specs 门只比特征身份，看不见换池。
+    cur_universe = resolve_serving_universe(cfg)
+    meta_universe = meta.get("universe")
+    if meta_universe is None:
+        print(f"[ML-SERVING WARN] artifact {d.name} 未记录 universe（旧训练器），"
+              f"无法校验池一致性，按同池放行——建议重训留痕", file=sys.stderr, flush=True)
+    elif str(meta_universe) != str(cur_universe):
+        _fail(f"模型训练 universe={meta_universe} 与当前服务 universe={cur_universe} 不一致"
+              f"——换池改变截面分布，旧模型对新池打分静默错位。二选一："
+              f"① 以当前 universe 重训 python private/experiments/train_ml_daily.py；"
+              f"② 改回 config multifactor.ml_serving.universe={meta_universe}。artifact={d.name}")
+
+    # 契约校验 1c：industry_neutral 一致性（P1-13）。中性化改变特征**值**而非
+    # 特征列身份，specs 门同样看不见。旧 artifact 未记录时按训练时未中性化处理。
+    cur_neutral = bool(cfg["multifactor"].get("industry_neutral", False))
+    meta_neutral = meta.get("industry_neutral")
+    if meta_neutral is None:
+        if cur_neutral:
+            _fail(f"artifact {d.name} 未记录 industry_neutral（按训练时未中性化），"
+                  f"当前 config 开启行业中性化 → 特征值语义不一致。二选一："
+                  f"① 改回 multifactor.industry_neutral=false；"
+                  f"② 重训 python private/experiments/train_ml_daily.py（新 artifact 自动记录此字段）")
+    elif bool(meta_neutral) != cur_neutral:
+        _fail(f"industry_neutral 契约已变（训练={bool(meta_neutral)} vs 当前={cur_neutral}）"
+              f"——中性化改变特征值，旧模型对新语义打分静默错位。二选一："
+              f"① 重训 python private/experiments/train_ml_daily.py；"
+              f"② 改回 multifactor.industry_neutral={str(bool(meta_neutral)).lower()}。artifact={d.name}")
 
     # 契约校验 2：新鲜度（距训练数据末的交易日数）
     if available_dates is not None:
@@ -308,7 +424,7 @@ def load_model_artifact(cfg: dict, available_dates=None,
             if stale > max_age:
                 _fail(f"ML 模型陈旧：距训练数据末（{meta['data_end']}）已 {stale} 个交易日，"
                       f"超过红线 {max_age}（ml_serving.max_age_days）。"
-                      f"先重训 scripts/train_ml_daily.py 再出信号——fail-loud 防拿旧模型当新信号。")
+                      f"先重训 private/experiments/train_ml_daily.py 再出信号——fail-loud 防拿旧模型当新信号。")
             # 契约校验 3：行情不得落后于模型（反向陈旧，2026-10-29 修）。
             # 上面的 stale 判的是"模型比行情旧"，但行情比模型旧时 stale 恒为 0——旧缓存
             # 会让报告显示"距训练末 0 个交易日"这种看似最健康的状态，实际在用两周前的
@@ -323,7 +439,8 @@ def load_model_artifact(cfg: dict, available_dates=None,
                 _fail(f"行情落后于模型：行情末 {dates[-1].date()} 比模型训练末日 "
                       f"{data_end.date()} 早 {lag_days} 个日历日（红线 {max_lag} 天）。"
                       f"通常是读到了未刷新的缓存键（缓存键含拉取起点，起点不一致即不同文件）。"
-                      f"先刷新行情缓存（python scripts/train_ml_daily.py）再出信号——"
+                      f"先刷新行情缓存（python scripts/prewarm_cache.py --daily "
+                      f"--start {serving_train_start(cfg)} --adjust 'qfq'）再出信号——"
                       f"拿陈旧价格打分等于凭空延迟交易。")
             # 契约校验 4：整条链路（行情+模型）都不得落后于日历。上面两条判的都是
             # "行情与模型彼此是否对齐"，两者一起陈旧时同时失效（cache-only 运行或

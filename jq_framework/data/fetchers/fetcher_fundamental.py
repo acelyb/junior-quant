@@ -77,7 +77,7 @@ def get_valuation(symbol: str, read_only: bool = False) -> pd.DataFrame:
         if path.exists():
             return pd.read_parquet(path)
         raise _snapshot.StrictCacheMiss(
-            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --fundamental 预热后重跑）")
     elif not _need_refresh(path, _fin_cache_days()):
         return pd.read_parquet(path)
 
@@ -139,7 +139,7 @@ def get_financial_indicator(symbol: str, read_only: bool = False) -> pd.DataFram
         if path.exists():
             return pd.read_parquet(path)
         raise _snapshot.StrictCacheMiss(
-            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；请先完成数据预热）")
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --fundamental 预热后重跑）")
     elif not _need_refresh(path, _fin_cache_days()):
         return pd.read_parquet(path)
 
