@@ -1031,7 +1031,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                      valid_min: dict[str, pd.DataFrame] | None = None,
                      persist_nav: str | os.PathLike | None = None,
                      model_callback=None, *, reinvest_stop_loss: bool = True,
-                     reinvest_take_profit: bool = True) -> dict:
+                     reinvest_take_profit: bool = True, ml_min_history_bars: int = 0) -> dict:
     """
     运行滚动样本外回测。
 
@@ -1056,6 +1056,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         行为与改动前逐字一致，所有现有调用零影响。
     reinvest_stop_loss: 单层开盘成交研究参数。False 时非调仓日的止损净款留至下次调仓。
     reinvest_take_profit: 同一执行路径对止盈净款的独立开关。
+    ml_min_history_bars: ML 研究参数。在信号日收盘打分后，按当时可见日线根数过滤选股候选。
     model_callback: 可选审计回调，ML 窗口训练后以 window/model/feature_names/train_end
         关键字调用。调用方可逐窗落盘，不在结果中累积模型；缺省 None 无额外开销。
     valid_min: 分钟级数据 {symbol: df}，供执行层 open_strength 过滤用。
@@ -1070,6 +1071,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 提前解析 weighting（原在 line ~386 解析；提前到此处供 ML 宽训练池分支判断），
     # line ~386 处删除重复赋值，保持单一来源。
     weighting = wf_cfg.get("weighting", "static")
+    if ml_min_history_bars < 0 or (ml_min_history_bars and weighting != "ml"):
+        raise ValueError("ml_min_history_bars requires a nonnegative minimum and ML weighting")
 
     if verbose:
         print(f"获取 {universe} 成分股 ...")
@@ -2033,6 +2036,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 else:
                     score = out
                     cs_map = {}
+                if ml_min_history_bars:
+                    eligible = [s for s in score.index if len(current[s]) >= ml_min_history_bars]
+                    score = score.loc[eligible]
                 new_syms = select_portfolio(score, top_n, list(holdings.keys()), buffer)
                 if attribution and weighting == "ml":
                     # 诊断只读模型输入和选股结果，不改变 ML 分数、排序或成交路径。
