@@ -45,7 +45,7 @@ from jq_framework.risk.cppi import CPPITimer
 from jq_framework.risk.vol_target import VolTargetTimer
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
-from jq_framework.backtest.execution import execution_returns, vol_relative_weights
+from jq_framework.backtest.execution import execute_stock_open, execution_returns, vol_relative_weights
 
 # 训练段 IC 计算的并行化：各因子 IC 互相独立，多进程并行（线程因 GIL 在纯 Python
 # 的逐日×逐股循环上不释放，实测反而更慢）。fork 模式下子进程继承父内存，
@@ -1495,6 +1495,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     bench_series = []
     window_reports = []
     holdings: dict[str, dict] = {}
+    deferred_sales: dict[str, float] = {}
     pending_trade: list[str] | None = None
     days_since_rebal = 0  # 距上次重算信号的天数，跨窗口延续（rebalance_days 控制换仓频率）
     # 簇B分层：layers.enabled=false 时此 dict 恒空，零副作用；enabled 时每层一套状态
@@ -1660,6 +1661,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
 
         if not directed or (weighting in ("ml", "ridge") and ml_model is None):
             w_nav_start = nav
+            deferred_sales.clear()
             pending_trade = None
             days_since_rebal = 0
             # Snapshot the same aggregate weights the active path held at the close.
@@ -1922,39 +1924,11 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             continue
         w_nav_start = nav
         for date, marked in active_dates(test_dates, wi):
-            day_cost = 0.0
             # Snapshot positions before open execution.  They earn the
             # close-to-open return even if a stop or rebalance sells them at
             # today's open.
-            pre_trade_holdings = {s: dict(info) for s, info in holdings.items()}
-            # (a) 止盈止损检查
-            if holdings:
-                to_sell = risk.filter_stops(holdings, date, valid)
-                sellable = [s for s in to_sell if is_tradeable(s, date, valid, "sell")]
-                rejected_sells += len(to_sell) - len(sellable)  # 跌停锁死：卖不掉，保留持仓次日重试
-                to_sell = sellable
-                if to_sell:
-                    for s in to_sell:
-                        reason = risk.check_stop_for_date(s, date, valid, holdings[s]["entry_price"],
-                                                          holdings[s].get("entry_date"))
-                        stop_count[reason] = stop_count.get(reason, 0) + 1
-                        if collect_exit_pnls:
-                            _p = get_open(s, date)
-                            _ep = holdings[s]["entry_price"]
-                            exit_pnls[reason].append(_p / _ep - 1 if _p and _ep > 0 else float('nan'))
-                            if collect_exit_events and _p and _ep > 0:
-                                exit_events.append(
-                                    {"symbol": s, "sell_date": date, "reason": reason,
-                                     "sell_price": _p, "pnl": _p / _ep - 1})
-                    sell_w = sum(holdings[s]["weight"] for s in to_sell)
-                    day_cost += sell_w * cost_sell
-                    total_cost += sell_w * cost_sell
-                    holdings = {s: info for s, info in holdings.items() if s not in to_sell}
-                    if holdings:
-                        scale = 1.0 / sum(info["weight"] for info in holdings.values())
-                        for s in holdings:
-                            holdings[s]["weight"] *= scale
-            # (b) 执行待成交信号
+            pre_trade_holdings = holdings
+            new_weights = None
             if pending_trade is not None:
                 new_syms = pending_trade
                 target_w = 1.0 / len(new_syms) if new_syms else 0
@@ -1973,44 +1947,25 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                     # Retain the submitted basket, including orders blocked at the open.
                     attribution_log.setdefault("rebalance_orders", []).append(
                         {"date": date, "window": wi, "weights": new_weights.copy()})
-                old_w = {s: info["weight"] for s, info in holdings.items()}
-                buy_amt = sum(new_weights[s] for s in new_syms if s not in old_w)
-                sell_amt = sum(old_w[s] for s in old_w if s not in new_weights)
-                if collect_exit_pnls:
-                    for s in old_w:
-                        if s not in new_weights and s in holdings:
-                            _p = get_open(s, date)
-                            _ep = holdings[s]["entry_price"]
-                            exit_pnls["passive"].append(_p / _ep - 1 if _p and _ep > 0 else float('nan'))
-                            if collect_exit_events and _p and _ep > 0:
-                                exit_events.append(
-                                    {"symbol": s, "sell_date": date, "reason": "passive",
-                                     "sell_price": _p, "pnl": _p / _ep - 1})
-                rebal = sum(abs(new_weights.get(s, 0) - old_w.get(s, 0))
-                            for s in set(new_weights) | set(old_w))
-                trade_cost = (buy_amt * cost_buy + sell_amt * cost_sell
-                              + rebal * (cost_buy + cost_sell) / 2) / 2
-                day_cost += trade_cost
-                total_cost += trade_cost
-                # 单边换手率采集（与 portfolio_runner 口径一致：目标篮 vs 上一期持仓）
-                turnovers.append(compute_turnover(new_syms, list(old_w.keys())))
-                new_holdings = {}
-                for s in new_syms:
-                    op = get_open(s, date)
-                    if op is None:
-                        continue
-                    if not is_tradeable(s, date, valid, "buy"):  # 涨停开盘锁死：买不到，跳过该股
-                        rejected_buys += 1
-                        continue
-                    if s in holdings:
-                        new_holdings[s] = {"weight": new_weights[s],
-                                           "entry_price": holdings[s]["entry_price"],
-                                           "entry_date": holdings[s]["entry_date"]}
-                    else:
-                        new_holdings[s] = {"weight": new_weights[s],
-                                           "entry_price": op, "entry_date": date}
-                holdings = new_holdings
+            holdings, deferred_sales, fills, day_cost, rejected = execute_stock_open(
+                pre_trade_holdings, new_weights, deferred_sales, date, valid, risk, cost_buy, cost_sell)
+            rejected_sells += rejected["sell"]
+            rejected_buys += rejected["buy"]
+            total_cost += day_cost
+            if pending_trade is not None:
+                turnovers.append(compute_turnover(pending_trade, list(pre_trade_holdings)))
                 pending_trade = None
+            for symbol, side, amount, price, reason in fills:
+                if side != "sell":
+                    continue
+                if reason != "passive":
+                    stop_count[reason] = stop_count.get(reason, 0) + 1
+                if collect_exit_pnls and amount == pre_trade_holdings[symbol]["weight"]:
+                    pnl = price / pre_trade_holdings[symbol]["entry_price"] - 1.
+                    exit_pnls[reason].append(pnl)
+                    if collect_exit_events:
+                        exit_events.append({"symbol": symbol, "sell_date": date, "reason": reason,
+                                            "sell_price": price, "pnl": pnl})
             if not marked:
                 port_ret, legs = execution_returns(pre_trade_holdings, holdings, date, valid)
                 mark_day(date, wi, port_ret, day_cost, legs)

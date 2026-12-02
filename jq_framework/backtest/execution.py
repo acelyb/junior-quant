@@ -13,6 +13,8 @@ from collections.abc import Mapping
 import numpy as np
 import pandas as pd
 
+from jq_framework.backtest.limits import is_tradeable
+
 
 def execution_returns(
     pre_positions: Mapping[str, Mapping],
@@ -114,3 +116,102 @@ def vol_relative_weights(
     avg_mult = total_mult / len(syms)
     return {s: target_w * mults[s] / avg_mult for s in syms}
 
+
+def execute_stock_open(holdings, target, deferred_sales, date, prices, risk, buy_fee, sell_fee):
+    """Execute a single-layer open. Fill amounts use pre-fee open NAV as numeraire.
+
+    A new target supersedes outstanding reductions. Between baskets only those
+    reductions and risk exits can sell. Only risk-exit proceeds fund interim buys.
+    """
+    positions = {s: dict(p) for s, p in holdings.items()}
+    reductions = {}
+    fills = []
+    rejected = {"buy": 0, "sell": 0}
+    quotes = {}
+
+    def fill_price(symbol, side):
+        if symbol not in quotes:
+            frame = prices.get(symbol)
+            rows = frame[frame["date"] == date] if frame is not None else None
+            price = None
+            if rows is not None and not rows.empty:
+                bar = rows.iloc[0]
+                volume = bar.get("volume", 1.)
+                if (pd.notna(volume) and volume > 0 and pd.notna(bar.open)
+                        and np.isfinite(bar.open) and bar.open > 0):
+                    price = float(bar.open)
+            quotes[symbol] = price
+        price = quotes[symbol]
+        if price is None or not is_tradeable(symbol, date, prices, side):
+            rejected[side] += 1
+            return None
+        return price
+
+    blocked_stops = set()
+    stop_sales = 0.
+    sold = 0.
+    for symbol, position in holdings.items():
+        weight = position["weight"]
+        desired = (target.get(symbol, 0.) if target is not None
+                   else deferred_sales.get(symbol, weight))
+        reason = risk.check_stop_for_date(symbol, date, prices, position["entry_price"],
+                                          position["entry_date"])
+        quantity = weight if reason else weight - desired
+        if quantity <= 0:
+            continue
+        price = fill_price(symbol, "sell")
+        if price is None:
+            if reason:
+                blocked_stops.add(symbol)
+            if desired < weight:
+                reductions[symbol] = desired
+            continue
+        if reason or desired == 0:
+            del positions[symbol]
+        else:
+            positions[symbol]["weight"] = desired
+        fills.append((symbol, "sell", quantity, price, reason or "passive"))
+        sold += quantity
+        if reason:
+            stop_sales += quantity
+
+    held = sum(p["weight"] for p in positions.values())
+    sell_cost = sold * sell_fee
+    cash = max(0., 1. - held - sell_cost)
+    if target is not None:
+        # Frozen positions occupy part of the requested gross exposure. New
+        # purchases share the remaining budget in proportion to their shortfalls.
+        increases = {s: w - positions.get(s, {}).get("weight", 0.) for s, w in target.items()}
+        budget = min(cash / (1. + buy_fee), max(0., sum(target.values()) - held))
+    else:
+        budget = min(cash, stop_sales * (1. - sell_fee)) / (1. + buy_fee)
+        increases = {s: p["weight"] for s, p in positions.items()
+                     if budget > 0 and s not in reductions}
+
+    orders = []
+    for symbol, weight in increases.items():
+        if weight > 0 and budget > 0 and symbol not in blocked_stops:
+            price = fill_price(symbol, "buy")
+            if price is not None:
+                orders.append((symbol, weight, price))
+    requested = sum(w for _, w, _ in orders)
+    bought = 0.
+    if requested:
+        scale = budget / requested
+        if target is not None:
+            scale = min(1., scale)
+        for symbol, weight, price in orders:
+            amount = weight * scale
+            if symbol not in positions:
+                positions[symbol] = {"weight": 0., "entry_price": price, "entry_date": date}
+            positions[symbol]["weight"] += amount
+            fills.append((symbol, "buy", amount, price, "rebalance" if target is not None else "stop_reinvest"))
+            bought += amount
+
+    fee = sell_cost + bought * buy_fee
+    # mark_day deducts the fee from NAV. Intraday exposures use that net NAV
+    # so a fee charged to cash does not also reduce the value of retained shares.
+    if fee:
+        for position in positions.values():
+            position["weight"] /= 1. - fee
+    return positions, reductions, fills, fee, rejected
