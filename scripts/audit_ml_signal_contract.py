@@ -148,6 +148,20 @@ def main() -> None:
                              and x.get("phase") == "intraday"})
         execution_date = exec_dates[0] if exec_dates else None
         execution_weights = {}
+        submitted_weights = {}
+        submitted_date = None
+        submitted_orders = (wf.get("attribution_log") or {}).get("rebalance_orders", [])
+        if execution_date:
+            submitted = [row for row in submitted_orders
+                         if str(row["date"]) == execution_date]
+            if len(submitted) > 1:
+                raise SystemExit(f"回测同一执行日存在多个 rebalance_orders: {execution_date}")
+            if submitted:
+                submitted_date = execution_date
+                submitted_weights = {
+                    symbol: float(weight)
+                    for symbol, weight in submitted[0]["weights"].items()
+                }
         if execution_date:
             execution_weights = {
                 x["symbol"]: float(x["weight"])
@@ -155,6 +169,11 @@ def main() -> None:
                 and x.get("phase") == "intraday"
             }
         signal_weights = {s: float(w) for s, w in signal.get("weights", {}).items()}
+        submitted_common = set(submitted_weights) | set(signal_weights)
+        submitted_diff = {
+            s: signal_weights.get(s, 0.0) - submitted_weights.get(s, 0.0)
+            for s in sorted(submitted_common)
+        }
         common = set(execution_weights) | set(signal_weights)
         weight_diff = {s: signal_weights.get(s, 0.0) - execution_weights.get(s, 0.0)
                        for s in sorted(common)}
@@ -174,6 +193,11 @@ def main() -> None:
             "missing_from_signal": sorted(bt_set - sig_set),
             "extra_in_signal": sorted(sig_set - bt_set),
             "signal_weight_sum": sum(signal_weights.values()),
+            "submitted_date": submitted_date,
+            "submitted_weights": submitted_weights,
+            "max_abs_submitted_weight_diff": max(
+                (abs(x) for x in submitted_diff.values()), default=0.0),
+            "submitted_weight_diff": submitted_diff,
             "execution_date": execution_date,
             "max_abs_weight_diff": max((abs(x) for x in weight_diff.values()),
                                         default=0.0),
