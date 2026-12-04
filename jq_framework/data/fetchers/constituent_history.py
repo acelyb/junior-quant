@@ -136,6 +136,7 @@ def load_membership_timeline(index_name: str, dates,
 
     root = Path(output_dir) / index_name
     snapshots: list[tuple[date, Path]] = []
+    snapshot_symbols: dict[date, frozenset[str]] = {}
     for path in sorted(root.glob(f"{index_name}_*.parquet")):
         try:
             frame = pd.read_parquet(path, columns=["snapshot_date", "symbol"])
@@ -147,7 +148,14 @@ def load_membership_timeline(index_name: str, dates,
         symbols = frame["symbol"].astype(str).str.zfill(6)
         if symbols.duplicated().any() or (~symbols.str.fullmatch(r"\d{6}")).any():
             raise ValueError(f"成分快照代码重复或格式非法: {path}")
-        snapshots.append((parsed.iloc[0], path))
+        snap_date = parsed.iloc[0]
+        symbol_set = frozenset(symbols)
+        previous = snapshot_symbols.get(snap_date)
+        if previous is not None and previous != symbol_set:
+            raise ValueError(
+                f"同一生效日存在冲突的成分快照: {index_name} {snap_date}")
+        snapshot_symbols[snap_date] = symbol_set
+        snapshots.append((snap_date, path))
     snapshots.sort(key=lambda item: (item[0], str(item[1])))
     if not snapshots or snapshots[0][0] > requested[0].date():
         raise FileNotFoundError(

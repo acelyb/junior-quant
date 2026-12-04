@@ -87,6 +87,23 @@ class ConstituentHistoryTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 load_membership_timeline("csi1000", ["2026-01-01"], td)
 
+    def test_membership_timeline_rejects_conflicting_same_date_snapshots(self):
+        with TemporaryDirectory() as td:
+            for retrieved, symbols in (("2026-01-16", ["000002", "600000"]),
+                                       ("2026-01-17", ["000003", "600000"])):
+                raw = pd.DataFrame({
+                    "日期": ["2026-01-15"] * 2,
+                    "指数代码": ["000852"] * 2,
+                    "成分券代码": symbols,
+                    "成分券名称": ["A", "B"],
+                    "交易所": ["深交所", "上交所"],
+                })
+                out = normalize_snapshot(raw, "csi1000",
+                                         pd.Timestamp(retrieved).to_pydatetime())
+                write_snapshot(out, td)
+            with self.assertRaisesRegex(ValueError, "冲突"):
+                load_membership_timeline("csi1000", ["2026-02-01"], td)
+
 
 if __name__ == "__main__":
     unittest.main()
