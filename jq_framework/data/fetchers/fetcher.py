@@ -1248,10 +1248,9 @@ def validate_constituent_provenance(metadata: dict,
     point-in-time backtest can opt in and avoid silently treating today's members as
     historical constituents.
 
-    P1-8：当前版本选股路径未接 PIT 闭环（加载器读全量 symbol 列，不按回测日过滤；
-    constituent_history.load_snapshot_as_of 无生产消费者），point_in_time_supported
-    恒 False——本门禁开启即必然 raise。报错必须如实说明并给可执行出口（关闭键），
-    不得引导"攒快照/导日期表"这类做了也无法通过门禁的无效操作。
+    当前静态成分加载路径读全量 symbol 列，不按回测日过滤。只有回测显式启用
+    ``universe_provenance.point_in_time`` 并使用 dated constituent timeline 后，
+    ``point_in_time_supported`` 才能为真。仅给静态缓存增加日期列不能通过本门禁。
     """
     if not require_point_in_time:
         return
@@ -1262,11 +1261,11 @@ def validate_constituent_provenance(metadata: dict,
     ]
     if missing:
         raise ValueError(
-            "要求 point-in-time 成分，但当前版本选股路径不支持 PIT: "
+            "要求 point-in-time 成分，但当前选股路径不支持 PIT: "
             + ", ".join(missing)
-            + "。成分加载器读取全量 symbol 列、不按回测日期过滤，缓存即便带生效日期字段"
-            "也不构成 PIT 选股（point_in_time_supported 恒为 False）——积累快照或导入"
-            "带生效日期的成分表都不能让本门禁通过，请勿做此无效操作。可执行出口："
+            + "。静态成分加载器读取全量 symbol 列、不按回测日期过滤，缓存即便带生效日期字段"
+            "也不构成 PIT 选股。仅积累快照或导入带生效日期的成分表不会自动改变静态加载路径。"
+            "可执行出口："
             "① 设 multifactor.universe_provenance.require_point_in_time=false（默认值），"
             "按最新成分运行，幸存者偏差边界已在报告 universe_metadata 中如实标注；"
             "② 确需 PIT 选股：待 load_snapshot_as_of 接入选股闭环（合入后跟进项）后再开启。"
