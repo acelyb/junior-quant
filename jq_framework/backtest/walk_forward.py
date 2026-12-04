@@ -33,6 +33,7 @@ from jq_framework.data.fetchers.fetcher import (get_index_constituents, describe
                                                 validate_constituent_provenance,
                           get_batch_daily, get_index_daily, get_stock_industry_map,
                           get_index_real_daily)
+from jq_framework.data.fetchers.constituent_history import load_membership_timeline
 from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
 from jq_framework.factors.composite import load_factor, composite_score, select_portfolio, compute_turnover
 from jq_framework.factors.composite_ml import composite_score_ml
@@ -1074,17 +1075,48 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     if ml_min_history_bars < 0 or (ml_min_history_bars and weighting != "ml"):
         raise ValueError("ml_min_history_bars requires a nonnegative minimum and ML weighting")
 
-    if verbose:
-        print(f"获取 {universe} 成分股 ...")
-    syms = get_index_constituents(universe, read_only=read_only)
-    bench_name = mf.get("benchmark", "csi300")
-    bench_syms = get_index_constituents(bench_name, read_only=read_only)
-    universe_metadata = {
-        "selection": describe_index_constituents(universe, syms),
-        "benchmark": describe_index_constituents(bench_name, bench_syms),
-        "warning": "当前成分缓存无生效日期时，历史窗口使用最新成分回填；不得视为 point-in-time 成分。",
-    }
     provenance_cfg = mf.get("universe_provenance", {}) or {}
+    # require_point_in_time 是硬门，同时隐式开启 PIT 加载；单独设置 enabled
+    # 只用于先做可复现的 PIT 研究而不把旧生产配置变成硬失败。
+    pit_enabled = bool(provenance_cfg.get("point_in_time", False)
+                       or provenance_cfg.get("require_point_in_time", False))
+    if pit_enabled and ((wf_cfg.get("ml_train_universe") is not None)
+                        or (wf_cfg.get("ml_dynamic_pool") or {}).get("enabled")
+                        or (wf_cfg.get("universe_expansion") or {}).get("enabled")):
+        raise ValueError(
+            "point_in_time 成分模式暂不与 ml_train_universe、ml_dynamic_pool 或 "
+            "universe_expansion 组合。先用单一带日期成分池完成 PIT 对账，避免训练域和选股域"
+            "混用不同时间口径。")
+    bench_name = mf.get("benchmark", "csi300")
+    # PIT 模式先读取回测覆盖期内的全部快照，并以各快照成员并集加载行情。
+    # 这里使用日历日期建立 as-of 映射，实际选股只会查交易日键；不会把未来快照泄漏到更早日期。
+    selection_timeline = None
+    benchmark_timeline = None
+    if pit_enabled:
+        pit_dir = provenance_cfg.get("snapshot_dir", "data/constituent_snapshots")
+        pit_start = pd.Timestamp(bt["start"]) - pd.Timedelta(days=int(train_days * 1.6))
+        pit_dates = pd.date_range(pit_start.normalize(), pd.Timestamp(bt["end"]).normalize(), freq="D")
+        selection_timeline, selection_meta = load_membership_timeline(universe, pit_dates, pit_dir)
+        benchmark_timeline, benchmark_meta = load_membership_timeline(bench_name, pit_dates, pit_dir)
+        syms = sorted(set().union(*selection_timeline.values()))
+        bench_syms = sorted(set().union(*benchmark_timeline.values()))
+        universe_metadata = {
+            "selection": selection_meta,
+            "benchmark": benchmark_meta,
+            "warning": None,
+        }
+        if verbose:
+            print(f"获取 {universe} PIT 成分股 ... 覆盖 {len(syms)} 只历史成员")
+    else:
+        if verbose:
+            print(f"获取 {universe} 成分股 ...")
+        syms = get_index_constituents(universe, read_only=read_only)
+        bench_syms = get_index_constituents(bench_name, read_only=read_only)
+        universe_metadata = {
+            "selection": describe_index_constituents(universe, syms),
+            "benchmark": describe_index_constituents(bench_name, bench_syms),
+            "warning": "当前成分缓存无生效日期时，历史窗口使用最新成分回填；不得视为 point-in-time 成分。",
+        }
     validate_constituent_provenance(
         universe_metadata,
         require_point_in_time=bool(provenance_cfg.get("require_point_in_time", False)),
@@ -1325,7 +1357,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 非 M7 路径在此立即计算，逐字不变。
     if not expansion_enabled:
         bench_df = get_index_daily(bench_syms, {s: valid.get(s, pd.DataFrame()) for s in bench_syms},
-                                   start=dates[0].strftime("%Y-%m-%d"))
+                                   start=dates[0].strftime("%Y-%m-%d"),
+                                   membership_by_date=benchmark_timeline)
         bench_ret = (bench_df.set_index("date")["nav"].pct_change()
                      if not bench_df.empty else pd.Series(dtype=float)).fillna(0.0)
 
@@ -1421,6 +1454,16 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 市值/流动性数据一次性预算后跨窗口复用：市值读 fin_value_em 缓存（严格 cache-only 下
     # 只读快照），成交额从 valid 的日线现算。开销实测可忽略（全 A 市值文件 5218 个约 60s）。
     pool_selector = None
+    if pit_enabled:
+        def _pit_selector(_date, _candidates, _timeline=selection_timeline):
+            members = _timeline.get(pd.Timestamp(_date).normalize())
+            if members is None:
+                raise RuntimeError(
+                    f"PIT 成分缺少训练日 {pd.Timestamp(_date).date()} 的 as-of 映射")
+            return [s for s in _candidates if s in members]
+        # 训练样本和测试选股使用同一日期成员集，避免只在消费层过滤而把
+        # 当时尚未入池的股票留在 ML 训练矩阵中。
+        pool_selector = _pit_selector
     if dynamic_pool_enabled:
         from jq_framework.factors.dynamic_pool import build_pool_selector
         from jq_framework.data.fetchers.fetcher_fundamental import get_valuation
@@ -2014,6 +2057,12 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 if expansion_enabled:
                     _u = universe_panel.get(date)
                     current = {s: d for s, d in current.items() if _u is None or s in _u}
+                elif selection_timeline is not None:
+                    _u = selection_timeline.get(pd.Timestamp(date).normalize())
+                    if _u is None:
+                        raise RuntimeError(
+                            f"PIT 成分缺少交易日 {pd.Timestamp(date).date()} 的 as-of 映射")
+                    current = {s: d for s, d in current.items() if s in _u}
                 else:
                     current = {s: d for s, d in current.items() if s in select_syms}
                 if weighting in ("ml", "ridge"):

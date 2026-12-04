@@ -112,6 +112,79 @@ def load_snapshot_as_of(index_name: str, as_of: str | date,
     return out, selected
 
 
+def load_membership_timeline(index_name: str, dates,
+                             output_dir: str | Path = "data/constituent_snapshots") -> tuple[dict, dict]:
+    """Load point-in-time membership for a collection of dates.
+
+    Each requested date is assigned the newest immutable snapshot whose
+    ``snapshot_date`` is no later than that date.  Snapshot files are read at
+    most once, which keeps long backtests from repeatedly loading the same
+    parquet file.  A missing snapshot before any requested date fails loudly.
+
+    Returns ``(membership_by_date, metadata)``.  The mapping keys are normalized
+    ``Timestamp`` objects and values are ``frozenset`` symbol codes.  This
+    helper only reads the append-only history directory and never falls back to
+    a future or current constituent list.
+    """
+    if index_name not in CSI_INDEX_CODES:
+        raise ValueError(f"不支持的中证指数: {index_name}，可选 {sorted(CSI_INDEX_CODES)}")
+    requested = sorted({pd.Timestamp(d).normalize() for d in dates})
+    if not requested:
+        return {}, {"index": index_name, "point_in_time": True,
+                    "point_in_time_supported": True, "n_snapshots": 0,
+                    "n_dates": 0}
+
+    root = Path(output_dir) / index_name
+    snapshots: list[tuple[date, Path]] = []
+    for path in sorted(root.glob(f"{index_name}_*.parquet")):
+        try:
+            frame = pd.read_parquet(path, columns=["snapshot_date", "symbol"])
+            parsed = pd.to_datetime(frame["snapshot_date"], errors="coerce").dt.date
+        except Exception as exc:
+            raise ValueError(f"无法读取成分快照 {path}: {exc}") from exc
+        if frame.empty or parsed.isna().any() or parsed.nunique() != 1:
+            raise ValueError(f"成分快照日期非法或为空: {path}")
+        symbols = frame["symbol"].astype(str).str.zfill(6)
+        if symbols.duplicated().any() or (~symbols.str.fullmatch(r"\d{6}")).any():
+            raise ValueError(f"成分快照代码重复或格式非法: {path}")
+        snapshots.append((parsed.iloc[0], path))
+    snapshots.sort(key=lambda item: (item[0], str(item[1])))
+    if not snapshots or snapshots[0][0] > requested[0].date():
+        raise FileNotFoundError(
+            f"{index_name} 在 {requested[0].date()} 之前没有可用成分快照: {root}")
+
+    loaded: dict[Path, frozenset[str]] = {}
+    timeline: dict[pd.Timestamp, frozenset[str]] = {}
+    selected_paths: dict[pd.Timestamp, Path] = {}
+    cursor = -1
+    for requested_date in requested:
+        while cursor + 1 < len(snapshots) and snapshots[cursor + 1][0] <= requested_date.date():
+            cursor += 1
+        if cursor < 0:
+            raise FileNotFoundError(
+                f"{index_name} 在 {requested_date.date()} 之前没有可用成分快照: {root}")
+        snap_date, path = snapshots[cursor]
+        if path not in loaded:
+            frame = pd.read_parquet(path, columns=["symbol"])
+            loaded[path] = frozenset(frame["symbol"].astype(str).str.zfill(6))
+        timeline[requested_date] = loaded[path]
+        selected_paths[requested_date] = path
+    metadata = {
+        "index": index_name,
+        "source": "dated_constituent_snapshots",
+        "point_in_time": True,
+        "point_in_time_supported": True,
+        "snapshot_dir": str(root),
+        "n_snapshots": len({path for path in selected_paths.values()}),
+        "n_dates": len(timeline),
+        "first_requested_date": str(requested[0].date()),
+        "last_requested_date": str(requested[-1].date()),
+        "first_snapshot_date": str(min(snapshots, key=lambda item: item[0])[0]),
+        "selected_snapshot_dates": sorted({str(path.name) for path in selected_paths.values()}),
+    }
+    return timeline, metadata
+
+
 def fetch_and_store(index_name: str,
                     output_dir: str | Path = "data/constituent_snapshots") -> tuple[pd.DataFrame, Path]:
     """Fetch one CSI current snapshot through AKShare and store it append-only."""

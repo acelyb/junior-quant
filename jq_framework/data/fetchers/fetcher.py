@@ -1425,7 +1425,8 @@ def get_batch_daily(symbols: list[str], start: str = "2020-01-01",
 
 
 def get_index_daily(symbols: list[str], price_dfs: dict[str, pd.DataFrame],
-                    start: str = "2020-01-01") -> pd.DataFrame:
+                    start: str = "2020-01-01",
+                    membership_by_date: dict | None = None) -> pd.DataFrame:
     """
     由成分股价格合成指数日净值（等权，起点归1），用作回测基准的近似。
     比 akshare 的指数行情接口更稳，且与成分股数据口径一致。
@@ -1441,8 +1442,17 @@ def get_index_daily(symbols: list[str], price_dfs: dict[str, pd.DataFrame],
     if not rets:
         return pd.DataFrame()
     ret_df = pd.DataFrame(rets)
-    # 等权：每日截面均值收益
-    daily_ret = ret_df.mean(axis=1)
+    # 等权：每日截面均值收益。PIT 模式按当日可见成分筛选，缺失行情仍由
+    # pandas mean(skipna=True) 处理；默认 None 保持原固定成分口径。
+    if membership_by_date is None:
+        daily_ret = ret_df.mean(axis=1)
+    else:
+        values = []
+        for dt, row in ret_df.iterrows():
+            members = membership_by_date.get(pd.Timestamp(dt).normalize(), ())
+            columns = [s for s in members if s in ret_df.columns]
+            values.append(row[columns].mean() if columns else np.nan)
+        daily_ret = pd.Series(values, index=ret_df.index, dtype="float64")
     daily_ret = daily_ret[daily_ret.index >= pd.Timestamp(start)]
     # 第一行 pct_change 为 nan，填 0 作为起点，并丢弃仍为 nan 的行
     daily_ret = daily_ret.fillna(0.0)
