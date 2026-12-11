@@ -175,6 +175,19 @@ class DataIntegrityTests(unittest.TestCase):
             self.assertTrue(partial["600636"].rev_yoy.isna().all())
             self.assertTrue(partial["000000"].empty)
 
+    def test_unresolved_filing_blocks_old_value_until_next_release(self):
+        days = pd.bdate_range("2019-09-30", periods=5)
+        fin = pd.DataFrame({"date": days[[0, 1, 4]], "roe": [4.16, 4.16, 4.18],
+                            "indicator_available": [True, False, True]})
+        val = pd.DataFrame({"date": days, "market_cap": 100.})
+        with patch.object(fetcher_fundamental, "get_financial_indicator", return_value=fin), \
+             patch.object(fetcher_fundamental, "get_valuation", return_value=val):
+            result = fetcher_fundamental.build_fundamental_data(
+                ["000666"], read_only=True, progress=False, allow_partial_cache=True)["000666"]
+        self.assertEqual(list(result.roe.dropna()), [4.16, 4.18])
+        self.assertTrue(result.roe.iloc[1:4].isna().all())
+        self.assertTrue(result.market_cap.eq(100.).all())
+
     def test_read_only_side_channels_fail_without_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "missing.parquet"

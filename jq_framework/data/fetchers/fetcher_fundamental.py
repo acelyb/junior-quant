@@ -211,6 +211,14 @@ def build_fundamental_data(symbols: list[str], progress: bool = True,
         try:
             val = read_component(get_valuation, sym)
             fin = read_component(get_financial_indicator, sym)
+            versioned = fin is not None and "indicator_available" in fin
+            if versioned:
+                valid = fin["indicator_available"]
+                if not pd.api.types.is_bool_dtype(valid) or valid.isna().any():
+                    raise ValueError(f"Invalid indicator availability for {sym}")
+                fin = fin.copy()
+                metrics = fin.columns.intersection(["roe", "rev_yoy", "netprofit_yoy"])
+                fin.loc[~valid, metrics] = float("nan")
             if val is None or val.empty:
                 if allow_partial_cache and fin is not None and not fin.empty:
                     # Factors query the last available row as of the signal close.
@@ -231,7 +239,10 @@ def build_fundamental_data(symbols: list[str], progress: bool = True,
                 # 财务字段在非公告日为 NaN，用最近一次公告值填充
                 fin_cols = [c for c in ["roe", "rev_yoy", "netprofit_yoy", "report_date"]
                             if c in merged.columns]
-                merged[fin_cols] = merged[fin_cols].ffill()
+                # An explicitly unavailable version ends the older observation.
+                # merge_asof already carries that state until the next release.
+                if not versioned:
+                    merged[fin_cols] = merged[fin_cols].ffill()
             elif allow_partial_cache:
                 for col in ("roe", "rev_yoy", "netprofit_yoy"):
                     merged[col] = float("nan")
