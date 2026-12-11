@@ -173,7 +173,7 @@ def get_financial_indicator(symbol: str, read_only: bool = False) -> pd.DataFram
 # ============ 合并构建基本面数据（防未来函数核心落点）============
 
 def build_fundamental_data(symbols: list[str], progress: bool = True,
-                           read_only: bool = False) -> dict[str, pd.DataFrame]:
+                           read_only: bool = False, *, allow_partial_cache: bool = False) -> dict[str, pd.DataFrame]:
     """
     批量构建 {symbol: 合并基本面 df}，供基本面因子注入。
 
@@ -187,7 +187,11 @@ def build_fundamental_data(symbols: list[str], progress: bool = True,
 
     read_only: True = cache-only（透传 get_valuation/get_financial_indicator）。
         主进程预热后 worker 用此模式，杜绝并发写 parquet 竞态。见 plans 点3。
+    allow_partial_cache: 只读研究模式允许单独使用日估值或公告指标。
+        缺文件时其字段保持缺失；已存在但无法解析的文件会导致本次运行失败。
     """
+    if allow_partial_cache and not read_only:
+        raise ValueError("Partial financial inputs require read_only mode")
     cfg = _load_config()
     workers = max(1, int(cfg.get("fetch_workers", 8)))
 
@@ -195,11 +199,24 @@ def build_fundamental_data(symbols: list[str], progress: bool = True,
     n = len(symbols)
     done = 0
 
+    def read_component(loader, sym):
+        try:
+            return loader(sym, read_only=read_only)
+        except _snapshot.StrictCacheMiss:
+            if not allow_partial_cache:
+                raise
+            return pd.DataFrame()
+
     def _one(sym: str) -> tuple[str, pd.DataFrame]:
         try:
-            val = get_valuation(sym, read_only=read_only)
-            fin = get_financial_indicator(sym, read_only=read_only)
+            val = read_component(get_valuation, sym)
+            fin = read_component(get_financial_indicator, sym)
             if val is None or val.empty:
+                if allow_partial_cache and fin is not None and not fin.empty:
+                    # Factors query the last available row as of the signal close.
+                    # Disclosure dates suffice when there are no daily valuations.
+                    return sym, fin.sort_values("date").assign(**{
+                        c: float("nan") for c in _VAL_COL_MAP.values() if c != "date"})
                 return sym, pd.DataFrame()
             # 统一 date 精度（估值 ms / 财务 us 不一致，merge_asof 要求完全相同）
             val = val.copy()
@@ -215,8 +232,13 @@ def build_fundamental_data(symbols: list[str], progress: bool = True,
                 fin_cols = [c for c in ["roe", "rev_yoy", "netprofit_yoy", "report_date"]
                             if c in merged.columns]
                 merged[fin_cols] = merged[fin_cols].ffill()
+            elif allow_partial_cache:
+                for col in ("roe", "rev_yoy", "netprofit_yoy"):
+                    merged[col] = float("nan")
             return sym, merged
         except Exception as e:
+            if allow_partial_cache:
+                raise
             if progress:
                 print(f"  {sym} 基本面失败: {str(e)[:60]}")
             return sym, pd.DataFrame()

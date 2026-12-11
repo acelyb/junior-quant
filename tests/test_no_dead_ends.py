@@ -144,7 +144,8 @@ class MinuteP0Tests(CacheTempMixin, unittest.TestCase):
         new_bars = pd.date_range("2026-11-20 13:05", periods=5, freq="5min")
         self.new = mkdf(list(self.win_dates) + list(new_bars),
                         np.round(np.concatenate([self.win_px, self.win_px[-5:] + 0.05]) * 0.98, 2))
-        self.new["amount"] = self.new["close"] * self.new["volume"]
+        # 成交额来自实际成交，调整行情坐标不改变它。
+        self.new["amount"] = np.concatenate([self.win_px, self.win_px[-5:] + 0.05]) * self.new["volume"]
 
     def _run(self, fresh):
         with mock.patch.object(FM, "_load_config", return_value=self.cfg), \
@@ -164,6 +165,12 @@ class MinuteP0Tests(CacheTempMixin, unittest.TestCase):
         out = self._run(bad)
         self.assertEqual(len(out), 70)
         self.assertEqual(len(pd.read_parquet(self.path)), 70)  # 磁盘未污染
+
+    def test_amount_revision_is_not_an_adjustment(self):
+        bad = self.new.copy()
+        bad.loc[0, "amount"] += 200
+        out = self._run(bad)
+        pd.testing.assert_frame_equal(out, self.cached)
 
     def test_source_empty_degrades(self):
         with mock.patch.object(FM, "_load_config", return_value=self.cfg), \
@@ -558,17 +565,41 @@ class PrewarmClosedLoopTests(CacheTempMixin, unittest.TestCase):
         spec.loader.exec_module(mod)
         return mod
 
-    def test_strict_cache_env_popped_at_import(self):
-        old = os.environ.get("QUANT_STRICT_CACHE")
-        os.environ["QUANT_STRICT_CACHE"] = "1"
-        try:
-            self._load_module()
-            self.assertIsNone(os.environ.get("QUANT_STRICT_CACHE"))
-        finally:
-            if old is None:
-                os.environ.pop("QUANT_STRICT_CACHE", None)
-            else:
-                os.environ["QUANT_STRICT_CACHE"] = old
+    def test_prewarm_preserves_strict_mode_and_refuses_writes(self):
+        with mock.patch.dict(os.environ, QUANT_STRICT_CACHE="1"), \
+             mock.patch.object(sys, "argv", ["prewarm_cache.py", "--daily"]), \
+             mock.patch.object(F, "get_index_constituents") as fetch:
+            mod = self._load_module()
+            self.assertEqual(mod.main(), 1)
+            self.assertEqual(os.environ["QUANT_STRICT_CACHE"], "1")
+            fetch.assert_not_called()
+
+    def test_futures_prewarm_uses_variety_for_carry_and_built(self):
+        mod = self._load_module()
+        cfg = {"futures": {"symbols": ["RB0"], "contract": "built"}}
+        with mock.patch.object(sys, "argv", ["prewarm_cache.py", "--futures"]), \
+             mock.patch.object(mod, "load_config", return_value=cfg), \
+             mock.patch.object(F, "_load_config", return_value=self.cfg), \
+             mock.patch.object(F, "get_index_constituents") as stocks, \
+             mock.patch.object(FF, "get_futures_contract_daily") as daily, \
+             mock.patch.object(FF, "get_roll_yield_series") as carry, \
+             mock.patch.object(FF, "build_contract_series") as built, \
+             mock.patch.object(FF, "get_futures_rules"):
+            self.assertEqual(mod.main(), 0)
+        stocks.assert_not_called()
+        self.assertEqual(daily.call_args.args, ("RB0",))
+        self.assertEqual(carry.call_args.args, ("RB",))
+        self.assertEqual(built.call_args.args, ("RB",))
+
+    def test_empty_carry_refresh_preserves_previous_series(self):
+        cached = pd.DataFrame({"date": pd.to_datetime(["2025-02-03"]), "roll_yield": [0.02]})
+        path = self.write_cache("carry_RB", cached)
+        with mock.patch.object(FF, "_contract_cache", return_value=(self.cfg, path)), \
+             mock.patch.object(FF, "_need_refresh", return_value=True), \
+             mock.patch.object(FF, "_fetch_roll_yield_series", return_value=cached.iloc[:0]):
+            with self.assertRaisesRegex(F.DataFetchError, "已保留"):
+                FF.get_roll_yield_series("RB", start_day="20250203")
+        pd.testing.assert_frame_equal(pd.read_parquet(path), cached)
 
     def test_minute_flags_reach_batch_call(self):
         import contextlib

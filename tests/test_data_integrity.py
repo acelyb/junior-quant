@@ -148,6 +148,33 @@ class DataIntegrityTests(unittest.TestCase):
                 minute_fetch.assert_not_called()
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_partial_financial_cache_respects_disclosure_dates_and_missing_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {"cache_dir": tmp, "strict_cache": True}
+            release = pd.Timestamp("2019-10-25")
+            pd.DataFrame({"date": [release], "roe": [1.06], "rev_yoy": [233.32]}).to_parquet(
+                Path(tmp) / "fin_indicator_em_000667.parquet")
+            pd.DataFrame({"date": [release], "market_cap": [1e9], "pe_ttm": [12.]}).to_parquet(
+                Path(tmp) / "fin_value_em_600636.parquet")
+            symbols = ["000667", "600636", "000000"]
+            with patch.object(fetcher_fundamental, "_load_config", return_value=cfg):
+                load = fetcher_fundamental.build_fundamental_data
+                default = load(symbols, read_only=True, progress=False)
+                self.assertTrue(all(df.empty for df in default.values()))
+                partial = load(symbols, read_only=True, progress=False, allow_partial_cache=True)
+                with self.assertRaises(ValueError):
+                    load(symbols, allow_partial_cache=True)
+                with patch.object(fetcher_fundamental, "get_valuation", side_effect=OSError("bad file")):
+                    with self.assertRaisesRegex(OSError, "bad file"):
+                        load(symbols, read_only=True, progress=False, allow_partial_cache=True)
+            indicator = partial["000667"]
+            self.assertTrue(indicator[indicator.date < release].empty)
+            self.assertEqual(indicator.loc[indicator.date == release, "roe"].item(), 1.06)
+            self.assertTrue(indicator.market_cap.isna().all())
+            self.assertEqual(partial["600636"].pe_ttm.item(), 12.)
+            self.assertTrue(partial["600636"].rev_yoy.isna().all())
+            self.assertTrue(partial["000000"].empty)
+
     def test_read_only_side_channels_fail_without_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "missing.parquet"

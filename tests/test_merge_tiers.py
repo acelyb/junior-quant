@@ -115,6 +115,28 @@ class MergeTierTests(CacheTempMixin, unittest.TestCase):
         self.assertIsNone(merged)
         self.assertIn("空", reason)
 
+    def test_disjoint_history_never_establishes_an_adjustment_anchor(self):
+        for start in ("2026-01-01", "2026-10-01"):
+            fresh = mkdf(pd.bdate_range(start, periods=6), self.base[:6])
+            merged, reason = F._merge_full_refresh(
+                self.cached, fresh, "qfq", self.key, self.cache_dir, allow_revisions=True)
+            self.assertIsNone(merged)
+            self.assertIn("无重叠", reason)
+
+    def test_repeated_rounded_refresh_does_not_rescale_oldest_bar(self):
+        fresh = mkdf(self.dates[-10:], np.round(self.base[-10:] * 0.95, 2))
+        first, bridge = F._merge_full_refresh(self.cached, fresh, "qfq", self.key, self.cache_dir)
+        self.assertIn("bridge_old_over_new", bridge)
+        replay, meta = F._merge_full_refresh(first, fresh.iloc[2:], "qfq", self.key, self.cache_dir)
+        self.assertIsNone(meta)
+        pd.testing.assert_frame_equal(first, replay, check_exact=True)
+
+    def test_one_cent_correction_cannot_rescale_orphans(self):
+        fresh = self.cached.tail(10).copy()
+        fresh.loc[fresh.index[-1], "close"] += 0.01
+        merged, _ = F._bridge_adjusted_increment(self.cached, fresh, "qfq")
+        self.assertIsNone(merged)
+
     def test_full_refresh_earlier_extension_allowed(self):
         earlier = pd.bdate_range("2026-05-01", periods=10)
         fresh = mkdf(list(earlier) + list(self.dates),

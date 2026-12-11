@@ -2,6 +2,17 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import pandas as pd
+
+
+def mock_training_rows(rows, horizon, delayed=False):
+    def build(*args, label_end_days, **kwargs):
+        ends = np.asarray(rows[3]) + horizon
+        if delayed:
+            ends[0] = 1000  # this security will still be suspended when validation begins
+        label_end_days.extend(ends)
+        return rows
+    return build
 
 
 class TestMlTrainingContract(unittest.TestCase):
@@ -28,7 +39,7 @@ class TestMlTrainingContract(unittest.TestCase):
             "refit_full_sample": True,
         }
 
-        with patch("jq_framework.backtest.walk_forward._build_train_xy", return_value=empty):
+        with patch("jq_framework.backtest.walk_forward._build_train_xy", side_effect=mock_training_rows(empty, 2)):
             model, names, diag = _train_ml_model({}, [], 2, cfg)
 
         self.assertIsNotNone(model)
@@ -59,11 +70,35 @@ class TestMlTrainingContract(unittest.TestCase):
             "num_threads": 1,
         }
 
-        with patch("jq_framework.backtest.walk_forward._build_train_xy", return_value=empty):
+        with patch("jq_framework.backtest.walk_forward._build_train_xy",
+                   side_effect=mock_training_rows(empty, 2, delayed=True)):
             _, _, diag = _train_ml_model({}, [], 2, cfg)
 
         self.assertFalse(diag["refit_full_sample"])
         self.assertLess(diag["n_train"], len(X))
+        self.assertEqual(diag["n_train"], 38 * 5 - 1)
+
+    def test_sample_start_preserves_feature_history_and_tracks_actual_label_end(self):
+        from jq_framework.backtest.walk_forward import _build_train_xy
+
+        dates = pd.bdate_range("2019-01-02", periods=20)
+        bars = pd.DataFrame({"date": dates, "close": np.arange(20) + 1.})
+        prices = {str(i): bars for i in range(11)}
+        prices["0"] = bars.drop([6, 7])
+
+        class HistoryLength:
+            name = "available"
+
+            def calc_cross_section(self, current, series_cache=None):
+                return pd.Series({s: len(d) for s, d in current.items()})
+
+        ends = []
+        X, _, _, starts, _ = _build_train_xy(
+            prices, [(HistoryLength(), 1.)], 2, {"freq": 5, "min_samples": 1, "sample_start": dates[5]},
+            series_caches={}, label_end_days=ends)
+        self.assertEqual(sorted(set(starts)), [5, 10, 15])
+        self.assertEqual(X[0, 0], 6)
+        self.assertEqual(ends[:2], [9, 7])
 
 
 if __name__ == "__main__":

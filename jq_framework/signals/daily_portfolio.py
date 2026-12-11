@@ -288,7 +288,7 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
                 and last["date"] == _as_of_date
                 and df["date"].iloc[-2] == market_prev):
             # 阈值与执行侧 is_tradeable 收敛（limits.close_limit_up，含 301 板）
-            if close_limit_up(s, close, float(df["close"].iloc[-2])):
+            if close_limit_up(s, close, float(df["close"].iloc[-2]), last["date"]):
                 limit_up.add(s)
 
     as_of = max((pd.Timestamp(df["date"].iloc[-1]) for df in price_dfs.values()),

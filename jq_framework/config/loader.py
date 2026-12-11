@@ -22,6 +22,7 @@ futures.yaml → stock.yaml → config.yaml。
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import yaml
@@ -86,3 +87,19 @@ def load_config(path: str | Path | None = None, market: str | None = None) -> di
     with open(p, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     return cfg or {}
+
+@contextmanager
+def use_config(path):
+    """让 CLI 的嵌套数据读取使用同一份显式配置。"""
+    if path is None:
+        yield
+        return
+    previous = os.environ.get("JQ_CONFIG")
+    os.environ["JQ_CONFIG"] = str(find_config(path))
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("JQ_CONFIG", None)
+        else:
+            os.environ["JQ_CONFIG"] = previous

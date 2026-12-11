@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -31,14 +30,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-# 预热是写路径（复审 C-P2-4）：钉住回测的 QUANT_STRICT_CACHE=1 若随 shell 残留，
-# 预热会全员 StrictCacheMiss 死循环（报错让你跑预热，预热又被严格模式拒绝）。
-# 本进程显式解除严格模式；QUANT_CACHE_DIR 保留（预热到指定目录是合法用法）。
-os.environ.pop("QUANT_STRICT_CACHE", None)
 
-import pandas as pd
-
-from jq_framework.config.loader import load_config
+from jq_framework.config.loader import load_config, use_config
 from jq_framework.data.fetchers import fetcher as F
 from jq_framework.data.fetchers import fetcher_minute as FM
 from jq_framework.data.fetchers import fetcher_futures as FF
@@ -54,7 +47,7 @@ def main() -> int:
     ap.add_argument("--config", default=None, help="配置文件路径（默认走发现链）")
     ap.add_argument("--start", default=None,
                     help="日线缓存键 start（默认 multifactor.ml_serving.train_start）")
-    ap.add_argument("--end", default=None, help="截止日（默认今天）")
+    ap.add_argument("--end", default=None, help="指数及期货查询截止日（股票日线按最新窗口预热）")
     ap.add_argument("--adjust", default="qfq", help="日线复权类型（默认 qfq）")
     ap.add_argument("--minute-freq", default=None,
                     help="分钟频率（默认 config data.minute_freq，通常 5）")
@@ -66,10 +59,21 @@ def main() -> int:
         ap.add_argument(f"--{t}", action="store_true", help=f"只预热{t}")
     args = ap.parse_args()
 
+    with use_config(args.config):
+        return _run(args)
+
+
+def _run(args) -> int:
     cfg = load_config(args.config)
     data_cfg = F._load_config()  # 尊重 QUANT_CACHE_DIR/QUANT_STRICT_CACHE 环境覆盖
     bt = cfg.get("multifactor", {})
     types = [t for t in ALL_TYPES if getattr(args, t)] or ALL_TYPES
+    cache_dirs = [data_cfg.get("cache_dir", "data/cache")]
+    if "minute" in types:
+        cache_dirs.append(data_cfg.get("cache_min_dir", "data/cache_min"))
+    if data_cfg.get("strict_cache") or any(F._snapshot.is_snapshot_path(d) for d in cache_dirs):
+        print("预热需要可写的活动缓存目录。请退出严格模式并将缓存目录指向活动数据。")
+        return 1
     start = args.start or bt.get("ml_serving", {}).get("train_start") or "2016-11-24"
     end = args.end or datetime.now().strftime("%Y-%m-%d")
     universe = args.universe or bt.get("universe", "csi1000")
@@ -86,14 +90,15 @@ def main() -> int:
 
     # 1) 成分股（其余类型依赖它，始终先跑）
     symbols: list[str] = []
-    try:
-        symbols = F.get_index_constituents(universe)
-        if benchmark != universe and benchmark in F.INDEX_SYMBOLS:
-            symbols = sorted(set(symbols) | set(F.get_index_constituents(benchmark)))
-        summary["constituents"] = f"{len(symbols)} 只"
-    except Exception as e:
-        _record("constituents", universe, e)
-        summary["constituents"] = f"失败: {str(e)[:60]}"
+    if set(types) & {"daily", "minute", "fundamental", "constituents"}:
+        try:
+            symbols = F.get_index_constituents(universe)
+            if benchmark != universe and benchmark in F.INDEX_SYMBOLS:
+                symbols = sorted(set(symbols) | set(F.get_index_constituents(benchmark)))
+            summary["constituents"] = f"{len(symbols)} 只"
+        except Exception as e:
+            _record("constituents", universe, e)
+            summary["constituents"] = f"失败: {str(e)[:60]}"
     if args.limit > 0:
         symbols = symbols[:args.limit]
     if not symbols and any(t in types for t in ("daily", "minute", "fundamental")):
@@ -102,12 +107,15 @@ def main() -> int:
     # 2) 日线批量（自带覆盖率红线；预热语境下红线 raise 记为失败继续其余类型）
     if "daily" in types and symbols:
         try:
-            out = F.get_batch_daily(symbols, start=start, adjust=args.adjust)
-            ok = sum(1 for df in out.values() if not df.empty)
+            ok = 0
+            for i in range(0, len(symbols), 32):
+                batch = F.get_batch_daily(symbols[i:i+32], start=start, adjust=args.adjust)
+                for sym, df in batch.items():
+                    if df.empty:
+                        _record("daily", sym, Exception("返回空"))
+                    else:
+                        ok += 1
             summary["daily"] = f"{ok}/{len(symbols)} 成功"
-            for sym, df in out.items():
-                if df.empty:
-                    _record("daily", sym, Exception("返回空"))
         except Exception as e:
             _record("daily", "batch", e)
             summary["daily"] = f"失败: {str(e)[:80]}"
@@ -115,16 +123,18 @@ def main() -> int:
     # 3) 分钟批量（滚动窗 ~2 月，历史随每日预热积累——孤本靠持续预热攒出来）
     if "minute" in types and symbols:
         try:
-            out = FM.get_batch_minute(
-                symbols,
-                freq=str(args.minute_freq or data_cfg.get("minute_freq", "5")),
-                adjust=args.minute_adjust if args.minute_adjust is not None
-                else data_cfg.get("minute_adjust", "qfq"))
-            ok = sum(1 for df in out.values() if not df.empty)
+            ok = 0
+            for i in range(0, len(symbols), 32):
+                batch = FM.get_batch_minute(
+                    symbols[i:i+32], freq=str(args.minute_freq or data_cfg.get("minute_freq", "5")),
+                    adjust=args.minute_adjust if args.minute_adjust is not None
+                    else data_cfg.get("minute_adjust", "qfq"))
+                for sym, df in batch.items():
+                    if df.empty:
+                        _record("minute", sym, Exception("返回空"))
+                    else:
+                        ok += 1
             summary["minute"] = f"{ok}/{len(symbols)} 成功"
-            for sym, df in out.items():
-                if df.empty:
-                    _record("minute", sym, Exception("返回空"))
         except Exception as e:
             _record("minute", "batch", e)
             summary["minute"] = f"失败: {str(e)[:80]}"
@@ -169,20 +179,21 @@ def main() -> int:
         built = str(fut.get("contract", "")) == "built"
         ok = 0
         for sym in fsyms:
+            variety = sym.removesuffix("0")
             try:
-                FF.get_futures_contract_daily(sym, start=fut.get("start"),
+                FF.get_futures_contract_daily(f"{variety}0", start=fut.get("start"),
                                               end=fut.get("end") or end)
                 ok += 1
             except Exception as e:
                 _record("futures", sym, e)
             try:
-                FF.get_roll_yield_series(sym, start_day=fut.get("start"),
+                FF.get_roll_yield_series(variety, start_day=fut.get("start"),
                                          end_day=fut.get("end") or end)
             except Exception as e:
                 _record("futures", f"{sym}:carry", e)
             if built:
                 try:
-                    FF.build_contract_series(sym, start=fut.get("start"),
+                    FF.build_contract_series(variety, start=fut.get("start"),
                                              end=fut.get("end") or end)
                 except Exception as e:
                     _record("futures", f"{sym}:built", e)

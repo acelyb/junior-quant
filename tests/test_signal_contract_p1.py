@@ -50,23 +50,27 @@ class LimitUpConvergenceTests(unittest.TestCase):
 
     def test_main_board_true_limit_up_detected(self):
         # 20.00 → 21.99 = +9.95%（qfq 舍入后的真涨停形态）
-        self.assertTrue(close_limit_up("600000", 21.99, 20.00))
+        self.assertTrue(close_limit_up("600000", 21.99, 20.00, "2023-06-01"))
 
     def test_main_board_normal_gain_not_blocked(self):
-        self.assertFalse(close_limit_up("600000", 21.80, 20.00))  # +9.0%
+        self.assertFalse(close_limit_up("600000", 21.80, 20.00, "2023-06-01"))  # +9.0%
 
     def test_301_board_uses_20pct_not_10pct(self):
         # 旧信号侧漏 301 板（按 0.095 判）：+12% 被误封。新口径 20% 板放行。
-        self.assertFalse(close_limit_up("301001", 22.40, 20.00))  # +12%
-        self.assertTrue(close_limit_up("301001", 23.99, 20.00))   # +19.95%
+        self.assertFalse(close_limit_up("301001", 22.40, 20.00, "2023-06-01"))  # +12%
+        self.assertTrue(close_limit_up("301001", 23.99, 20.00, "2023-06-01"))   # +19.95%
+
+    def test_chinext_reform_uses_bar_date(self):
+        self.assertTrue(close_limit_up("300001", 11, 10, "2020-08-21"))
+        self.assertFalse(close_limit_up("300001", 11, 10, "2020-08-24"))
 
     def test_star_board_20pct(self):
-        self.assertFalse(close_limit_up("688001", 22.40, 20.00))
-        self.assertTrue(close_limit_up("688001", 23.99, 20.00))
+        self.assertFalse(close_limit_up("688001", 22.40, 20.00, "2023-06-01"))
+        self.assertTrue(close_limit_up("688001", 23.99, 20.00, "2023-06-01"))
 
     def test_invalid_prev_close_returns_false(self):
-        self.assertFalse(close_limit_up("600000", 21.99, 0.0))
-        self.assertFalse(close_limit_up("600000", 21.99, float("nan")))
+        self.assertFalse(close_limit_up("600000", 21.99, 0.0, "2023-06-01"))
+        self.assertFalse(close_limit_up("600000", 21.99, float("nan"), "2023-06-01"))
 
 
 class LimitUpAdjacencyTests(CacheTempMixin, unittest.TestCase):
@@ -203,23 +207,21 @@ class FundamentalCoverageTests(CacheTempMixin, unittest.TestCase):
             def set_industry_map(self, m):
                 self.industry_map = m
 
-        old = MS._LAST_INDUSTRY_NEUTRAL
-        try:
-            with mock.patch.object(MS, "load_factor", return_value=_PlainFactor()), \
-                 mock.patch.object(MS, "_production_factor_specs",
-                                   return_value=[{"module": "x", "class": "Y", "params": {}}]), \
-                 mock.patch(target, side_effect=RuntimeError("industry down")), \
-                 contextlib.redirect_stderr(io.StringIO()):
-                MS.build_production_factors(cfg, syms=[], verbose=False, read_only=True)
-            self.assertIs(MS._LAST_INDUSTRY_NEUTRAL, False)
-            with mock.patch.object(MS, "load_factor", return_value=_PlainFactor()), \
-                 mock.patch.object(MS, "_production_factor_specs",
-                                   return_value=[{"module": "x", "class": "Y", "params": {}}]), \
-                 mock.patch(target, return_value={"600000": "银行"}):
-                MS.build_production_factors(cfg, syms=[], verbose=False, read_only=True)
-            self.assertIs(MS._LAST_INDUSTRY_NEUTRAL, True)
-        finally:
-            MS._LAST_INDUSTRY_NEUTRAL = old
+        failed, success = {}, {}
+        with mock.patch.object(MS, "load_factor", return_value=_PlainFactor()), \
+             mock.patch.object(MS, "_production_factor_specs",
+                               return_value=[{"module": "x", "class": "Y", "params": {}}]), \
+             mock.patch(target, side_effect=RuntimeError("industry down")), \
+             contextlib.redirect_stderr(io.StringIO()):
+            MS.build_production_factors(cfg, syms=[], verbose=False, read_only=True, diag=failed)
+        self.assertIs(failed["industry_neutral"], False)
+        with mock.patch.object(MS, "load_factor", return_value=_PlainFactor()), \
+             mock.patch.object(MS, "_production_factor_specs",
+                               return_value=[{"module": "x", "class": "Y", "params": {}}]), \
+             mock.patch(target, return_value={"600000": "银行"}):
+            MS.build_production_factors(cfg, syms=[], verbose=False, read_only=True, diag=success)
+        self.assertIs(success["industry_neutral"], True)
+        self.assertIs(failed["industry_neutral"], False)
 
 
 class ZeroFillTraceTests(unittest.TestCase):
@@ -262,12 +264,6 @@ class ModelContractGateTests(CacheTempMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.models_dir = self.tmp / "models"
-        self._old_ctx = MS._LAST_INDUSTRY_NEUTRAL
-        MS._LAST_INDUSTRY_NEUTRAL = None
-
-    def tearDown(self):
-        MS._LAST_INDUSTRY_NEUTRAL = self._old_ctx
-        super().tearDown()
 
     def _save(self, meta_extra):
         meta = {"horizon": 10, "data_end": "2023-06-30", "factor_specs": [],
@@ -337,10 +333,8 @@ class ModelContractGateTests(CacheTempMixin, unittest.TestCase):
         cfg = _mkcfg(industry_neutral=False, models_dir=self.models_dir)
         self._load(cfg)
 
-    def test_save_records_industry_neutral_from_assembly_context(self):
-        # 训练器（submodule）meta 不含此键：装配上下文补记，重训出口不死路
-        MS._LAST_INDUSTRY_NEUTRAL = True
-        d = self._save({})
+    def test_save_preserves_explicit_training_contract(self):
+        d = self._save({"industry_neutral": True})
         meta = json.loads((d / "meta.json").read_text())
         self.assertIs(meta["industry_neutral"], True)
         cfg = _mkcfg(industry_neutral=True, models_dir=self.models_dir)

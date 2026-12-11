@@ -33,6 +33,7 @@ from jq_framework.data.fetchers.fetcher import (get_index_constituents, describe
                                                 validate_constituent_provenance,
                           get_batch_daily, get_index_daily, get_stock_industry_map,
                           get_index_real_daily)
+from jq_framework.data.fetchers.constituent_history import load_membership_timeline
 from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
 from jq_framework.factors.composite import load_factor, composite_score, select_portfolio, compute_turnover
 from jq_framework.factors.composite_ml import composite_score_ml
@@ -45,7 +46,7 @@ from jq_framework.risk.cppi import CPPITimer
 from jq_framework.risk.vol_target import VolTargetTimer
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
-from jq_framework.backtest.execution import execution_returns, vol_relative_weights
+from jq_framework.backtest.execution import execute_stock_open, execution_returns, vol_relative_weights
 
 # 训练段 IC 计算的并行化：各因子 IC 互相独立，多进程并行（线程因 GIL 在纯 Python
 # 的逐日×逐股循环上不释放，实测反而更慢）。fork 模式下子进程继承父内存，
@@ -404,7 +405,7 @@ class _SeedEnsemble:
 
 
 def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=None,
-                    pool_selector=None):
+                    pool_selector=None, *, label_end_days=None):
     """训练段特征/标签矩阵构建（P1-3 抽取，2026-10-21：ML 与 ridge 两训练档共用唯一实现）。
 
     自 _train_ml_model 原样语句迁移（含注释），语句零改动——ML 路径字节级不变由钉住
@@ -432,6 +433,7 @@ def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     # 对齐所有股票日期轴（同 calc_factor_ic 口径）
     all_dates = sorted(set().union(*[set(df["date"]) for df in train_price_dfs.values()
                                      if not df.empty]))
+    calendar_index = {d: i for i, d in enumerate(all_dates)} if label_end_days is not None else {}
     sym_data = {}
     for sym, df in train_price_dfs.items():
         if df.empty:
@@ -442,7 +444,11 @@ def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     feat_rows = []
     label_rows = []
     row_day_idx = []  # 每行对应的采样日序号（i 在采样循环里的值），供验证集按日切分+留 gap
-    for i in range(0, len(all_dates) - horizon, freq):
+    # Earlier quotes remain available to rolling features. Only labelled samples
+    # and the sampling grid start at the requested date.
+    sample_start = ml_cfg.get("sample_start")
+    first = bisect_left(all_dates, pd.Timestamp(sample_start)) if sample_start is not None else 0
+    for i in range(first, len(all_dates) - horizon, freq):
         date = all_dates[i]
         # 截到 date 的数据（位置切片，含 date 行——与 calc_factor_ic 的 sub 同口径）
         current = {}
@@ -485,7 +491,6 @@ def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
         fe_state = fe_cfg["state"] if fe_cfg is not None else False
         day_state = state_values(current) if fe_state else None
         # 各 symbol 未来收益
-        date_idx = all_dates.index(date)
         for sym, d in sym_data.items():
             if sym not in current:
                 continue
@@ -505,6 +510,8 @@ def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
             feat_rows.append(row)
             label_rows.append(fr)
             row_day_idx.append(i)
+            if label_end_days is not None:
+                label_end_days.append(calendar_index[closes.index[pos + horizon]])
 
     if len(feat_rows) < int(ml_cfg.get("min_samples", 500)):
         diag = {"status": "empty", "reason": "insufficient_samples", "n_samples": len(feat_rows)}
@@ -591,7 +598,7 @@ def _ml_seeds(ml_cfg: dict) -> list[int]:
 
 
 def _train_ml_model_cv(X, y, feature_names, row_day_idx, horizon,
-                       ml_cfg, cv_cfg, sel_diag=None):
+                       ml_cfg, cv_cfg, sel_diag=None, label_end_days=None):
     """M1 早停/超参 CV 化（计划§八 M1，2026-10-23 预登记）：扩窗式时序分块 CV 在小网格
     上选超参与等效轮数，替换"单片噪声验证集早停"——正则化强度不再由窗口末段 20% 单片
     验证集的噪声决定（病灶1：收缩旋钮被噪声拧）。
@@ -623,6 +630,7 @@ def _train_ml_model_cv(X, y, feature_names, row_day_idx, horizon,
     n_estimators = int(ml_cfg.get("n_estimators", 300))
 
     rdi = np.asarray(row_day_idx)
+    ends = rdi + horizon if label_end_days is None else np.asarray(label_end_days)
     blocks = np.array_split(np.unique(rdi), n_folds + 1)
     base = _ml_base_params(ml_cfg, cv_seed)
 
@@ -636,7 +644,7 @@ def _train_ml_model_cv(X, y, feature_names, row_day_idx, horizon,
             val_days = blocks[k]
             min_val_day = int(val_days.min())
             val_mask = np.isin(rdi, val_days.tolist())
-            train_mask = (~val_mask) & (rdi <= min_val_day - horizon)
+            train_mask = (~val_mask) & (ends <= min_val_day)
             if train_mask.sum() < 1 or val_mask.sum() < 1:
                 fold_scores.append(float("nan"))
                 fold_rounds.append(0)
@@ -725,9 +733,10 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     import lightgbm as lgb
 
     # 特征/标签构建（P1-3 抽取至 _build_train_xy，语句原样迁移；ridge 档同源复用）
+    label_end_days = []
     X, y, feature_names, row_day_idx, _empty_diag = _build_train_xy(
         train_price_dfs, factors, horizon, ml_cfg, series_caches,
-        pool_selector=pool_selector)
+        pool_selector=pool_selector, label_end_days=label_end_days)
     if _empty_diag is not None:
         return None, feature_names, _empty_diag  # 样本不足，该窗口 ML 退化为空仓
 
@@ -754,7 +763,7 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
         _cv_min_days = int(cv_cfg.get("min_days", 48))
         if len(rdi_arr) and len(np.unique(rdi_arr)) >= _cv_min_days:
             return _train_ml_model_cv(X, y, feature_names, row_day_idx, horizon,
-                                      ml_cfg, cv_cfg, sel_diag)
+                                      ml_cfg, cv_cfg, sel_diag, label_end_days=label_end_days)
         print(f"    [M1-cv] 采样日不足（{len(np.unique(rdi_arr))} < {_cv_min_days}），"
               f"该窗口回退现行末段验证集路径", flush=True)
 
@@ -776,7 +785,8 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
             val_mask = np.isin(rdi, list(val_days))
             # gap：训练集排除与验证集最早日相距 < horizon 的采样日（标签重叠窗口）
             min_val_day = min(val_days)
-            train_mask = (~val_mask) & (rdi <= min_val_day - horizon)
+            # Ten observed bars can span more than ten market sessions during a halt.
+            train_mask = (~val_mask) & (np.asarray(label_end_days) <= min_val_day)
             if train_mask.sum() >= int(ml_cfg.get("min_samples", 500)) and val_mask.sum() >= 1:
                 X_tr, y_tr = X[train_mask], y[train_mask]
                 X_val, y_val = X[val_mask], y[val_mask]
@@ -1030,7 +1040,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                      skip_missing: bool = False,
                      valid_min: dict[str, pd.DataFrame] | None = None,
                      persist_nav: str | os.PathLike | None = None,
-                     model_callback=None) -> dict:
+                     model_callback=None, *, reinvest_stop_loss: bool = True,
+                     reinvest_take_profit: bool = True, ml_min_history_bars: int = 0) -> dict:
     """
     运行滚动样本外回测。
 
@@ -1053,6 +1064,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         （列: date/nav/bench_nav，升序）。用于回撤控制叠加层（CPPI/vol-target）实验——
         需要主策略真实 nav 序列做底，在它之上仿真叠加层而非重跑回测。默认 None=不落盘，
         行为与改动前逐字一致，所有现有调用零影响。
+    reinvest_stop_loss: 单层开盘成交研究参数。False 时非调仓日的止损净款留至下次调仓。
+    reinvest_take_profit: 同一执行路径对止盈净款的独立开关。
+    ml_min_history_bars: ML 研究参数。在信号日收盘打分后，按当时可见日线根数过滤选股候选。
     model_callback: 可选审计回调，ML 窗口训练后以 window/model/feature_names/train_end
         关键字调用。调用方可逐窗落盘，不在结果中累积模型；缺省 None 无额外开销。
     valid_min: 分钟级数据 {symbol: df}，供执行层 open_strength 过滤用。
@@ -1067,18 +1081,55 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 提前解析 weighting（原在 line ~386 解析；提前到此处供 ML 宽训练池分支判断），
     # line ~386 处删除重复赋值，保持单一来源。
     weighting = wf_cfg.get("weighting", "static")
+    if ml_min_history_bars < 0 or (ml_min_history_bars and weighting != "ml"):
+        raise ValueError("ml_min_history_bars requires a nonnegative minimum and ML weighting")
 
-    if verbose:
-        print(f"获取 {universe} 成分股 ...")
-    syms = get_index_constituents(universe, read_only=read_only)
-    bench_name = mf.get("benchmark", "csi300")
-    bench_syms = get_index_constituents(bench_name, read_only=read_only)
-    universe_metadata = {
-        "selection": describe_index_constituents(universe, syms),
-        "benchmark": describe_index_constituents(bench_name, bench_syms),
-        "warning": "当前成分缓存无生效日期时，历史窗口使用最新成分回填；不得视为 point-in-time 成分。",
-    }
     provenance_cfg = mf.get("universe_provenance", {}) or {}
+    # require_point_in_time 是硬门，同时隐式开启 PIT 加载；单独设置 enabled
+    # 只用于先做可复现的 PIT 研究而不把旧生产配置变成硬失败。
+    pit_enabled = bool(provenance_cfg.get("point_in_time", False)
+                       or provenance_cfg.get("require_point_in_time", False))
+    if pit_enabled and ((wf_cfg.get("ml_train_universe") is not None)
+                        or (wf_cfg.get("ml_dynamic_pool") or {}).get("enabled")
+                        or (wf_cfg.get("universe_expansion") or {}).get("enabled")):
+        raise ValueError(
+            "point_in_time 成分模式暂不与 ml_train_universe、ml_dynamic_pool 或 "
+            "universe_expansion 组合。先用单一带日期成分池完成 PIT 对账，避免训练域和选股域"
+            "混用不同时间口径。")
+    bench_name = mf.get("benchmark", "csi300")
+    # PIT 模式先读取回测覆盖期内的全部快照，并以各快照成员并集加载行情。
+    # 这里使用日历日期建立 as-of 映射，实际选股只会查交易日键；不会把未来快照泄漏到更早日期。
+    selection_timeline = None
+    benchmark_timeline = None
+    if pit_enabled:
+        pit_dir = provenance_cfg.get("snapshot_dir", "data/constituent_snapshots")
+        pit_start = pd.Timestamp(bt["start"]) - pd.Timedelta(days=int(train_days * 1.6))
+        sample_start = (wf_cfg.get("ml") or {}).get("sample_start")
+        oos = bt.get("oos_start") or wf_cfg.get("oos_start")
+        if weighting in ("ml", "ridge") and sample_start is not None and oos is not None:
+            pit_start = max(pit_start, min(pd.Timestamp(sample_start), pd.Timestamp(oos)))
+        pit_dates = pd.date_range(pit_start.normalize(), pd.Timestamp(bt["end"]).normalize(), freq="D")
+        selection_timeline, selection_meta = load_membership_timeline(universe, pit_dates, pit_dir)
+        benchmark_timeline, benchmark_meta = load_membership_timeline(bench_name, pit_dates, pit_dir)
+        syms = sorted(set().union(*selection_timeline.values()))
+        bench_syms = sorted(set().union(*benchmark_timeline.values()))
+        universe_metadata = {
+            "selection": selection_meta,
+            "benchmark": benchmark_meta,
+            "warning": None,
+        }
+        if verbose:
+            print(f"获取 {universe} PIT 成分股 ... 覆盖 {len(syms)} 只历史成员")
+    else:
+        if verbose:
+            print(f"获取 {universe} 成分股 ...")
+        syms = get_index_constituents(universe, read_only=read_only)
+        bench_syms = get_index_constituents(bench_name, read_only=read_only)
+        universe_metadata = {
+            "selection": describe_index_constituents(universe, syms),
+            "benchmark": describe_index_constituents(bench_name, bench_syms),
+            "warning": "当前成分缓存无生效日期时，历史窗口使用最新成分回填；不得视为 point-in-time 成分。",
+        }
     validate_constituent_provenance(
         universe_metadata,
         require_point_in_time=bool(provenance_cfg.get("require_point_in_time", False)),
@@ -1181,13 +1232,10 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     all_dates = sorted(set().union(*[set(df["date"]) for df in valid.values()]))
     dates = [d for d in all_dates if start_dt <= d <= pd.Timestamp(bt["end"])]
     if not dates:
-        # 复审 B-P2-9：空 dates 原会先在 verbose 打印/基准段 dates[0] 抛 IndexError
-        # （裸崩溃无出口）。fail-loud 带可执行修复。
-        raise RuntimeError(
-            f"无可用交易日：行情按 [{start_dt:%Y-%m-%d}, {bt['end']}] 过滤后为空"
-            f"（原始数据共 {len(all_dates)} 天）。常见原因：backtest.start/end 超出数据范围"
-            f"或缓存为空。修复：python scripts/prewarm_cache.py --daily "
-            f"--start {start_dt:%Y-%m-%d} 预热，或调整 multifactor.backtest.start/end")
+        raise ValueError(
+            f"{universe} 在预热起点 {start_dt:%Y-%m-%d} 至 {bt['end']} 无可用日线交易日"
+            f"（请求 {len(all_syms)} 只，返回非空行情 {len(valid)} 只）。请核对行情覆盖和起始日期缓存键。"
+        )
     if verbose:
         print(f"总区间: {dates[0].date()} -> {dates[-1].date()}, 共 {len(dates)} 个交易日")
 
@@ -1250,10 +1298,14 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             print("拉取申万一级行业映射（用于行业中性化）...")
         try:
             industry_map = get_stock_industry_map(read_only=read_only)
+            if not industry_map:
+                raise ValueError('行业映射为空')
             for factor, _ in factors:
                 factor.industry_neutral = True
                 factor.set_industry_map(industry_map)
         except Exception as e:
+            if model_callback is not None:
+                raise ValueError("模型审计所需的行业映射注入失败") from e
             # 降级必须可见（复审 B-P2-5 同类）：verbose=False 的批量/worker 运行
             # 里静默跳过中性化 = 特征值语义变了却无迹可查。
             print(f"[WARN] 行业映射拉取失败，跳过中性化（特征值语义降级）: {e}",
@@ -1265,13 +1317,16 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         if verbose:
             print("拉取基本面数据（估值+财务）注入基本面因子 ...")
         try:
-            fund_data = build_fundamental_data(all_syms, progress=verbose, read_only=read_only)
+            fund_options = {"allow_partial_cache": True} if bt.get("allow_partial_financial_cache") else {}
+            fund_data = build_fundamental_data(all_syms, progress=verbose, read_only=read_only, **fund_options)
             for factor, _ in factors:
                 factor.set_fundamental_data(fund_data)
             if verbose:
                 ok = sum(1 for v in fund_data.values() if v is not None and not v.empty)
                 print(f"  基本面数据: {ok}/{len(all_syms)} 只股票就绪")
         except Exception as e:
+            if bt.get("allow_partial_financial_cache"):
+                raise
             print(f"[WARN] 基本面数据拉取失败，基本面因子将返回 None（特征降级）: {e}",
                   flush=True)
 
@@ -1318,7 +1373,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 非 M7 路径在此立即计算，逐字不变。
     if not expansion_enabled:
         bench_df = get_index_daily(bench_syms, {s: valid.get(s, pd.DataFrame()) for s in bench_syms},
-                                   start=dates[0].strftime("%Y-%m-%d"))
+                                   start=dates[0].strftime("%Y-%m-%d"),
+                                   membership_by_date=benchmark_timeline)
         bench_ret = (bench_df.set_index("date")["nav"].pct_change()
                      if not bench_df.empty else pd.Series(dtype=float)).fillna(0.0)
 
@@ -1414,6 +1470,16 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 市值/流动性数据一次性预算后跨窗口复用：市值读 fin_value_em 缓存（严格 cache-only 下
     # 只读快照），成交额从 valid 的日线现算。开销实测可忽略（全 A 市值文件 5218 个约 60s）。
     pool_selector = None
+    if pit_enabled:
+        def _pit_selector(_date, _candidates, _timeline=selection_timeline):
+            members = _timeline.get(pd.Timestamp(_date).normalize())
+            if members is None:
+                raise RuntimeError(
+                    f"PIT 成分缺少训练日 {pd.Timestamp(_date).date()} 的 as-of 映射")
+            return [s for s in _candidates if s in members]
+        # 训练样本和测试选股使用同一日期成员集，避免只在消费层过滤而把
+        # 当时尚未入池的股票留在 ML 训练矩阵中。
+        pool_selector = _pit_selector
     if dynamic_pool_enabled:
         from jq_framework.factors.dynamic_pool import build_pool_selector
         from jq_framework.data.fetchers.fetcher_fundamental import get_valuation
@@ -1494,12 +1560,15 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     bench_series = []
     window_reports = []
     holdings: dict[str, dict] = {}
+    deferred_sales: dict[str, float] = {}
     pending_trade: list[str] | None = None
     days_since_rebal = 0  # 距上次重算信号的天数，跨窗口延续（rebalance_days 控制换仓频率）
     # 簇B分层：layers.enabled=false 时此 dict 恒空，零副作用；enabled 时每层一套状态
     # （lstate[name] = {holdings, pending_trade, days_since_rebal, directed, series_cache}）。
     # 状态跨窗口延续（同 legacy），directed/series_cache 每窗口由 Edit-3 块刷新。聚合走
     # A 分层子组合 w_s=Σ_l δ(l,s)(1/n_layers)/N_l，见测试段分层分支。
+    if layers_enabled and not (reinvest_stop_loss and reinvest_take_profit):
+        raise ValueError("止盈止损留现金对照仅支持单层执行")
     if layers_enabled:
         lstate: dict[str, dict] = {ln: {"holdings": {}, "pending_trade": None,
                                         "days_since_rebal": 0,
@@ -1528,12 +1597,82 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 归因原料（attribution=True 时填充）：每日各持仓股收益 + 每个调仓日各因子截面打分
     attribution_log = {"daily_returns": [], "selection_scores": [], "ml_exposure": []}
 
-    def get_open(sym, date):
+    def get_open(sym, date, *, require_trade=False):
         df = valid.get(sym)
         if df is None:
             return None
         row = df[df["date"] == date]
-        return row["open"].iloc[0] if not row.empty else None
+        if row.empty or (require_trade and "volume" in row and row["volume"].eq(0).any()):
+            return None
+        return row["open"].iloc[0]
+
+    # Keep exit orders separate so that an unfilled sale survives a model change.
+    liquidation_weights = {}
+    liquidation_entries = {}
+
+    def mark_day(date, window, port_ret, day_cost, legs):
+        nonlocal nav, bench_nav
+        if attribution:
+            attribution_log["daily_returns"].extend({"window": window, **leg} for leg in legs)
+        cppi_w = cppi_timer.update(nav) if cppi_timer.enabled else 1.0
+        vt_w = vol_target_timer.update(nav) if vol_target_timer.enabled else 1.0
+        if layers_enabled:
+            rsrs = market_timer.get_multiplier(date) if market_timer.enabled else 1.0
+            port_ret *= min(rsrs, cppi_w, vt_w)
+        else:
+            # Single-layer RSRS is already reflected in the position weights.
+            port_ret *= min(cppi_w, vt_w)
+        nav *= (1 + port_ret) * (1 - day_cost)
+        br = bench_ret.get(date, 0.0)
+        bench_nav *= 1 + (0.0 if pd.isna(br) else br)
+        nav_series.append({"date": date, "nav": nav})
+        bench_series.append({"date": date, "nav": bench_nav})
+
+    def liquidate_day(date, window):
+        nonlocal liquidation_weights, total_cost, rejected_sells
+        overnight, legs = execution_returns(liquidation_weights, {}, date, valid)
+        open_values = liquidation_weights.copy()
+        for leg in legs:
+            open_values[leg["symbol"]] *= 1 + leg["ret"]
+        # Values are expressed in units of yesterday's closing NAV.
+        sold_value = 0.0
+        for symbol in list(open_values):
+            op = get_open(symbol, date, require_trade=True)
+            if (op is None or pd.isna(op) or not np.isfinite(op) or op <= 0
+                    or not is_tradeable(symbol, date, valid, "sell")):
+                rejected_sells += 1
+                continue
+            sold_value += open_values.pop(symbol)
+            for entry_price in liquidation_entries.pop(symbol):
+                if collect_exit_pnls:
+                    pnl = op / entry_price - 1
+                    exit_pnls["passive"].append(pnl)
+                    if collect_exit_events:
+                        exit_events.append({"symbol": symbol, "sell_date": date, "reason": "passive",
+                                            "sell_price": op, "pnl": pnl})
+        sold_weight = sold_value / (1 + overnight)
+        day_cost = sold_weight * cost_sell
+        if sold_weight:
+            turnovers.append(sold_weight / 2)  # one-sided turnover for sales only
+        total_cost += day_cost
+        net_open = (1 + overnight) * (1 - day_cost)
+        post = {s: value / net_open for s, value in open_values.items()}
+        intraday, day_legs = execution_returns({}, post, date, valid)
+        for leg in day_legs:
+            post[leg["symbol"]] *= 1 + leg["ret"]
+        liquidation_weights = {s: value / (1 + intraday) for s, value in post.items()}
+        mark_day(date, window, (1 + overnight) * (1 + intraday) - 1, day_cost, legs + day_legs)
+
+    def active_dates(dates, window):
+        for date in dates:
+            marked = bool(liquidation_weights)
+            if marked:
+                liquidate_day(date, window)
+                if liquidation_weights:
+                    continue
+            # On the last fill date the open has settled, but the close can
+            # already form a fresh signal for the following open.
+            yield date, marked
 
     for wi, (train_dates, test_dates) in enumerate(windows):
         # --- 训练：在训练段算各因子方向（linear）/ 训练 ML 模型（ml）---
@@ -1575,6 +1714,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             if ml_model is not None:
                 entry["ml_feature_importance"] = dict(
                     zip(feature_names, ml_model.feature_importance(importance_type="gain").tolist()))
+            if "best_iter_by_seed" in _ml_diag:
+                entry["ml_best_iter_by_seed"] = {**_ml_diag["best_iter_by_seed"], **_ml_diag.get("dropped_by_seed", {})}
             if weighting == "ridge":
                 entry["ridge_alpha"] = _ml_diag.get("alpha")  # CV 选中的正则强度（P1-3 诊断）
             direction_log.append(entry)
@@ -1588,20 +1729,30 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             direction_log.append({"window": wi, "train_end": train_end, **{k: v for k, v in dirs.items()}})
 
         if not directed or (weighting in ("ml", "ridge") and ml_model is None):
-            # 所有因子都不显著（linear）/ 样本不足（ml/ridge）：该测试段空仓
+            w_nav_start = nav
+            deferred_sales.clear()
+            pending_trade = None
+            days_since_rebal = 0
+            # Snapshot the same aggregate weights the active path held at the close.
+            books = [holdings]
+            if layers_enabled:
+                books = [st["holdings"] for st in lstate.values()]
+                for st in lstate.values():
+                    st["pending_trade"] = None
+                    st["days_since_rebal"] = 0
+            for book in books:
+                for symbol, position in book.items():
+                    weight = 1 / len(books) / len(book) if layers_enabled else position["weight"]
+                    liquidation_weights[symbol] = liquidation_weights.get(symbol, 0.0) + weight
+                    liquidation_entries.setdefault(symbol, []).append(position["entry_price"])
+                book.clear()
             for date in test_dates:
-                br = bench_ret.get(date, 0.0)
-                if br is None or (isinstance(br, float) and np.isnan(br)):
-                    br = 0.0
-                bench_nav *= (1 + br)
-                nav_series.append({"date": date, "nav": nav})
-                bench_series.append({"date": date, "nav": bench_nav})
+                liquidate_day(date, wi)
             window_reports.append({"window": wi, "train_end": train_end,
                                    "window_start": str(test_dates[0].date()),
                                    "window_end": str(test_dates[-1].date()),
                                    "n_days": len(test_dates),
-                                   # 空仓窗：策略 nav 不动，窗口收益恒 0；基准照常推进
-                                   "window_return": 0.0,
+                                   "window_return": nav / w_nav_start - 1,
                                    "bench_window_return": bench_nav / w_bench_start - 1,
                                    "status": "all_factors_insignificant"})
             continue
@@ -1683,7 +1834,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                         pos[_s] = pos.get(_s, 0.0) + _base
                 return pos
 
-            for date in test_dates:
+            for date, marked in active_dates(test_dates, wi):
                 day_cost = 0.0
                 # Snapshot positions before open execution.  These positions
                 # carry the close-to-open return even when a stop or rebalance
@@ -1759,27 +1910,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                     for ln in pending_layers:
                         lstate[ln]["holdings"] = temp_hold[ln]
                         lstate[ln]["pending_trade"] = None
-                # (c) 当日收益 + 顶层总仓位缩放（RSRS/CPPI/vol-target，默认全关→恒1.0）
-                # 隔夜段属于开盘前仓位，开盘后段属于执行后的仓位。
-                post_layer_positions = _layer_positions()
-                port_ret, _legs = execution_returns(
-                    pre_layer_positions, post_layer_positions, date, valid)
-                if attribution:
-                    for leg in _legs:
-                        attribution_log["daily_returns"].append(
-                            {"window": wi, **leg})
-                _rsrs = market_timer.get_multiplier(date) if market_timer.enabled else 1.0
-                _cppi_w = cppi_timer.update(nav) if cppi_timer.enabled else 1.0
-                _vt_w = vol_target_timer.update(nav) if vol_target_timer.enabled else 1.0
-                if market_timer.enabled or cppi_timer.enabled or vol_target_timer.enabled:
-                    port_ret *= min(_rsrs, _cppi_w, _vt_w)
-                nav *= (1 + port_ret) * (1 - day_cost)
-                br = bench_ret.get(date, 0.0)
-                if br is None or (isinstance(br, float) and np.isnan(br)):
-                    br = 0.0
-                bench_nav *= (1 + br)
-                nav_series.append({"date": date, "nav": nav})
-                bench_series.append({"date": date, "nav": bench_nav})
+                if not marked:
+                    port_ret, legs = execution_returns(pre_layer_positions, _layer_positions(), date, valid)
+                    mark_day(date, wi, port_ret, day_cost, legs)
                 # (d) 收盘逐层产生信号（各层独立 rebalance_days/走各自 top_n+buffer）
                 _need_current = True
                 for ln, st in lstate.items():
@@ -1859,40 +1992,13 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                                    "status": "ok", "layered": True})
             continue
         w_nav_start = nav
-        for date in test_dates:
-            day_cost = 0.0
+        for date, marked in active_dates(test_dates, wi):
             # Snapshot positions before open execution.  They earn the
             # close-to-open return even if a stop or rebalance sells them at
             # today's open.
-            pre_trade_holdings = {s: dict(info) for s, info in holdings.items()}
-            # (a) 止盈止损检查
-            if holdings:
-                to_sell = risk.filter_stops(holdings, date, valid)
-                sellable = [s for s in to_sell if is_tradeable(s, date, valid, "sell")]
-                rejected_sells += len(to_sell) - len(sellable)  # 跌停锁死：卖不掉，保留持仓次日重试
-                to_sell = sellable
-                if to_sell:
-                    for s in to_sell:
-                        reason = risk.check_stop_for_date(s, date, valid, holdings[s]["entry_price"],
-                                                          holdings[s].get("entry_date"))
-                        stop_count[reason] = stop_count.get(reason, 0) + 1
-                        if collect_exit_pnls:
-                            _p = get_open(s, date)
-                            _ep = holdings[s]["entry_price"]
-                            exit_pnls[reason].append(_p / _ep - 1 if _p and _ep > 0 else float('nan'))
-                            if collect_exit_events and _p and _ep > 0:
-                                exit_events.append(
-                                    {"symbol": s, "sell_date": date, "reason": reason,
-                                     "sell_price": _p, "pnl": _p / _ep - 1})
-                    sell_w = sum(holdings[s]["weight"] for s in to_sell)
-                    day_cost += sell_w * cost_sell
-                    total_cost += sell_w * cost_sell
-                    holdings = {s: info for s, info in holdings.items() if s not in to_sell}
-                    if holdings:
-                        scale = 1.0 / sum(info["weight"] for info in holdings.values())
-                        for s in holdings:
-                            holdings[s]["weight"] *= scale
-            # (b) 执行待成交信号
+            pre_trade_holdings = holdings
+            members = selection_timeline[pd.Timestamp(date).normalize()] if selection_timeline is not None else None
+            new_weights = None
             if pending_trade is not None:
                 new_syms = pending_trade
                 target_w = 1.0 / len(new_syms) if new_syms else 0
@@ -1907,73 +2013,39 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 if market_timer.enabled and new_syms:
                     market_mult = market_timer.get_multiplier(date)
                     new_weights = {s: w * market_mult for s, w in new_weights.items()}
-                old_w = {s: info["weight"] for s, info in holdings.items()}
-                buy_amt = sum(new_weights[s] for s in new_syms if s not in old_w)
-                sell_amt = sum(old_w[s] for s in old_w if s not in new_weights)
-                if collect_exit_pnls:
-                    for s in old_w:
-                        if s not in new_weights and s in holdings:
-                            _p = get_open(s, date)
-                            _ep = holdings[s]["entry_price"]
-                            exit_pnls["passive"].append(_p / _ep - 1 if _p and _ep > 0 else float('nan'))
-                            if collect_exit_events and _p and _ep > 0:
-                                exit_events.append(
-                                    {"symbol": s, "sell_date": date, "reason": "passive",
-                                     "sell_price": _p, "pnl": _p / _ep - 1})
-                rebal = sum(abs(new_weights.get(s, 0) - old_w.get(s, 0))
-                            for s in set(new_weights) | set(old_w))
-                trade_cost = (buy_amt * cost_buy + sell_amt * cost_sell
-                              + rebal * (cost_buy + cost_sell) / 2) / 2
-                day_cost += trade_cost
-                total_cost += trade_cost
-                # 单边换手率采集（与 portfolio_runner 口径一致：目标篮 vs 上一期持仓）
-                turnovers.append(compute_turnover(new_syms, list(old_w.keys())))
-                new_holdings = {}
-                for s in new_syms:
-                    op = get_open(s, date)
-                    if op is None:
-                        continue
-                    if not is_tradeable(s, date, valid, "buy"):  # 涨停开盘锁死：买不到，跳过该股
-                        rejected_buys += 1
-                        continue
-                    if s in holdings:
-                        new_holdings[s] = {"weight": new_weights[s],
-                                           "entry_price": holdings[s]["entry_price"],
-                                           "entry_date": holdings[s]["entry_date"]}
-                    else:
-                        new_holdings[s] = {"weight": new_weights[s],
-                                           "entry_price": op, "entry_date": date}
-                holdings = new_holdings
+                if members is not None:
+                    new_weights = {s: w for s, w in new_weights.items() if s in members}
+                if attribution:
+                    # Retain the submitted basket, including orders blocked at the open.
+                    attribution_log.setdefault("rebalance_orders", []).append(
+                        {"date": date, "window": wi, "weights": new_weights.copy()})
+            holdings, deferred_sales, fills, day_cost, rejected = execute_stock_open(
+                pre_trade_holdings, new_weights, deferred_sales, date, valid, risk, cost_buy, cost_sell,
+                reinvest_stop_loss=reinvest_stop_loss, reinvest_take_profit=reinvest_take_profit, eligible_buys=members)
+            rejected_sells += rejected["sell"]
+            rejected_buys += rejected["buy"]
+            total_cost += day_cost
+            if attribution and fills:
+                attribution_log.setdefault("open_fills", []).extend(
+                    {"date": date, "symbol": sym, "side": side, "weight": amount, "price": price}
+                    for sym, side, amount, price, _ in fills)
+            if pending_trade is not None:
+                turnovers.append(compute_turnover(list(new_weights), list(pre_trade_holdings)))
                 pending_trade = None
-            # (c) 当日收益：交易前仓位承担隔夜段，交易后仓位承担开盘后段。
-            port_ret, _legs = execution_returns(
-                pre_trade_holdings, holdings, date, valid)
-            if attribution:
-                for leg in _legs:
-                    attribution_log["daily_returns"].append(
-                        {"window": wi, **leg})
-            # CPPI 总仓位缩放：用 t-1 收盘 nav 算 t 日仓位系数 w，缩当日组合收益。
-            # 在 port_ret 层施加（非权重层）：w 缩总仓位，现金占比 (1-w) 收益为 0，
-            # 个股相对权重不变。与 RSRS 的根本差异——CPPI 依赖内生 nav 无法预计算，
-            # 必须逐日实时算且非调仓日也缩仓（否则 21 天里 20 天仓位不受控）。
-            # 无未来函数：nav 在此处是 t-1 收盘值（前一日循环末已更新），update 用 t-1
-            # 算 w_t 喂 t 日 port_ret，与 overlay_cppi.py 的 V[t-1] 口径一致（已校准）。
-            # 默认关闭→update 恒 1.0 零开销，行为逐字不变。
-            # 仓位层总仓位缩放（CPPI + vol-target，同在 port_ret 层逐日施加）。
-            # 两者机制相反：CPPI 看净值水平（cushion）反应性保底，vol-target 看已实现波动率
-            # （σ_target/σ_realized）预防性控风险水平。同时开时取 min（较严减仓胜出，不叠加）。
-            # 各自默认关闭→update 恒 1.0；只一个开时即乘该 w。无未来函数：w 用 t-1 nav 算。
-            _cppi_w = cppi_timer.update(nav) if cppi_timer.enabled else 1.0
-            _vt_w = vol_target_timer.update(nav) if vol_target_timer.enabled else 1.0
-            if cppi_timer.enabled or vol_target_timer.enabled:
-                port_ret *= min(_cppi_w, _vt_w)
-            nav *= (1 + port_ret) * (1 - day_cost)
-            br = bench_ret.get(date, 0.0)
-            if br is None or (isinstance(br, float) and np.isnan(br)):
-                br = 0.0
-            bench_nav *= (1 + br)
-            nav_series.append({"date": date, "nav": nav})
-            bench_series.append({"date": date, "nav": bench_nav})
+            for symbol, side, amount, price, reason in fills:
+                if side != "sell":
+                    continue
+                if reason != "passive":
+                    stop_count[reason] = stop_count.get(reason, 0) + 1
+                if collect_exit_pnls and amount == pre_trade_holdings[symbol]["weight"]:
+                    pnl = price / pre_trade_holdings[symbol]["entry_price"] - 1.
+                    exit_pnls[reason].append(pnl)
+                    if collect_exit_events:
+                        exit_events.append({"symbol": symbol, "sell_date": date, "reason": reason,
+                                            "sell_price": price, "pnl": pnl})
+            if not marked:
+                port_ret, legs = execution_returns(pre_trade_holdings, holdings, date, valid)
+                mark_day(date, wi, port_ret, day_cost, legs)
             # (d) 收盘产生信号（rebalance_days 控制换仓频率：仅到调仓日或空仓时重算，否则保持持仓）
             if days_since_rebal >= rebalance_days or not holdings:
                 current = {s: df[df["date"] <= date] for s, df in valid.items()
@@ -2010,6 +2082,12 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 if expansion_enabled:
                     _u = universe_panel.get(date)
                     current = {s: d for s, d in current.items() if _u is None or s in _u}
+                elif selection_timeline is not None:
+                    _u = selection_timeline.get(pd.Timestamp(date).normalize())
+                    if _u is None:
+                        raise RuntimeError(
+                            f"PIT 成分缺少交易日 {pd.Timestamp(date).date()} 的 as-of 映射")
+                    current = {s: d for s, d in current.items() if s in _u}
                 else:
                     current = {s: d for s, d in current.items() if s in select_syms}
                 if weighting in ("ml", "ridge"):
@@ -2032,6 +2110,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 else:
                     score = out
                     cs_map = {}
+                if ml_min_history_bars:
+                    eligible = [s for s in score.index if len(current[s]) >= ml_min_history_bars]
+                    score = score.loc[eligible]
                 new_syms = select_portfolio(score, top_n, list(holdings.keys()), buffer)
                 if attribution and weighting == "ml":
                     # 诊断只读模型输入和选股结果，不改变 ML 分数、排序或成交路径。

@@ -15,27 +15,30 @@ from __future__ import annotations
 
 import pandas as pd
 
+_CHINEXT_REFORM = pd.Timestamp("2020-08-24").date()
 
-def _limit_threshold(sym: str) -> float:
-    """板块涨跌停幅度：科创板/创业板 0.20，主板 0.10。"""
-    # 688=科创板, 300/301=创业板(20%); 600/601/603/605/000/001/002/003=主板(10%)
-    if sym.startswith(("688", "300", "301")):
+
+def board_limit_fraction(sym: str, date) -> float:
+    """普通交易日板块涨跌幅，创业板从 2020-08-24 起实行 20%。"""
+    if sym.startswith("688"):
+        return 0.20
+    if sym.startswith(("300", "301")) and pd.Timestamp(date).date() >= _CHINEXT_REFORM:
         return 0.20
     return 0.10
 
 
-def close_limit_up(sym: str, close: float, prev_close: float,
+def close_limit_up(sym: str, close: float, prev_close: float, date,
                    tol: float = 0.001) -> bool:
     """收盘口径涨停判定（信号侧 P1-11）：与执行侧共享板块阈值与容差。
 
     信号侧原用 0.095/0.195 且漏 301 板，与执行侧 is_tradeable（0.099/0.199、
-    含 301）分叉——同一只票信号说涨停、回测说可买。收敛到同一 _limit_threshold。
+    含 301）分叉——同一只票信号说涨停、回测说可买。收敛到同一 board_limit_fraction。
     语义差异保留：信号用 T 收盘预测次日开盘可买性，执行用次日开盘确认。
     调用方须自行保证 prev_close 是**相邻交易日**收盘（停牌缺口会跨期误判）。
     """
     if prev_close is None or prev_close <= 0 or pd.isna(close) or pd.isna(prev_close):
         return False
-    return close / prev_close - 1 >= _limit_threshold(sym) - tol
+    return close / prev_close - 1 >= board_limit_fraction(sym, date) - tol
 
 
 def is_tradeable(sym: str, date, valid: dict[str, pd.DataFrame], direction: str,
@@ -68,7 +71,7 @@ def is_tradeable(sym: str, date, valid: dict[str, pd.DataFrame], direction: str,
     prev_close = prev["close"].iloc[-1]
     if prev_close <= 0 or pd.isna(open_price) or pd.isna(prev_close):
         return True
-    thresh = _limit_threshold(sym) - tol
+    thresh = board_limit_fraction(sym, date) - tol
     change = open_price / prev_close - 1
     if direction == "buy":
         return change < thresh

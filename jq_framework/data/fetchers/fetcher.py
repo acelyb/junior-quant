@@ -318,6 +318,8 @@ def _bridge_adjusted_increment(cached: pd.DataFrame,
     inc = incoming.copy()
     old["date"] = pd.to_datetime(old["date"])
     inc["date"] = pd.to_datetime(inc["date"])
+    if old["date"].duplicated().any() or inc["date"].duplicated().any():
+        return None, None
     common = sorted(set(old["date"]) & set(inc["date"]))
     if len(common) < min_overlap:
         return None, None
@@ -342,14 +344,19 @@ def _bridge_adjusted_increment(cached: pd.DataFrame,
     if bool((rel_err > allowed).any()):
         return None, None
 
-    # volume 不随复权缩放：重叠区 volume 必须逐位一致，否则属源修订（T3），
-    # 不在桥接里静默保留旧值或猜测（P0-2：volume 修订曾必卡死）。
-    if "volume" in old.columns and "volume" in inc.columns:
-        ov = pd.to_numeric(old.set_index("date").loc[common, "volume"], errors="coerce")
-        nv = pd.to_numeric(inc.set_index("date").loc[common, "volume"], errors="coerce")
-        same = (ov == nv) | (ov.isna() & nv.isna())
-        if not bool(same.all()):
-            return None, None
+    # 比例变化须超过两端舍入误差，否则单根一分钱的纠错也会重算整段孤本。
+    if not (abs(bridge - 1.0) > allowed).any():
+        return None, None
+    price_cols = ["open", "high", "low", "close"]
+    other_cols = old.columns.difference(["date", *price_cols])
+    if not set(other_cols).issubset(inc.columns):
+        return None, None
+    try:
+        pd.testing.assert_frame_equal(
+            old.set_index("date").loc[common, other_cols],
+            inc.set_index("date").loc[common, other_cols], check_dtype=False, check_exact=True)
+    except AssertionError:
+        return None, None
 
     # old/new = bridge，故把旧历史乘以 1/bridge 转到最新数据源坐标。
     # 只缩放 OHLC（复审 C-P2-6 核实）：amount 是源端原始成交额（真实货币，
@@ -367,6 +374,9 @@ def _bridge_adjusted_increment(cached: pd.DataFrame,
                                              price_cols_only=True)
     if merged is None:
         return None, None
+    # 重叠段已经验证，保留源端实际精度；仅源端缺失的历史沿用换算值。
+    merged = pd.concat([scaled_old[~scaled_old["date"].isin(inc["date"])], inc],
+                       ignore_index=True).sort_values("date").reset_index(drop=True)
     meta = {
         "adjust": adjust,
         "bridge_old_over_new": bridge,
@@ -484,13 +494,9 @@ def _accept_source_revisions(cached: pd.DataFrame, incoming: pd.DataFrame,
         return None, None
     if set(old.columns) - {"date"} - set(inc.columns):
         return None, None
-    # 接受修订前显式快照（不依赖每日屏障的"当天第一次"语义），保证每次修订可回滚
-    try:
-        _snapshot.freeze(cache_dir, reason=f"revision:{key}")
-    except Exception as exc:
-        print(f"[WARN] 修订前快照失败，拒绝接受修订 {key}: {exc}", flush=True)
-        return None, None
     common = sorted(set(old["date"]) & set(inc["date"]))
+    if not common:
+        return None, None
     revisions: dict = {}
     if common:
         cols = [c for c in old.columns if c != "date" and c in inc.columns]
@@ -506,6 +512,14 @@ def _accept_source_revisions(cached: pd.DataFrame, incoming: pd.DataFrame,
                         None if pd.isna(ov) else (ov.item() if hasattr(ov, "item") else ov),
                         None if pd.isna(nv) else (nv.item() if hasattr(nv, "item") else nv),
                     ]
+    if len(revisions) > max(1, len(common) // 2):
+        return None, revisions
+    # 接受修订前显式快照（不依赖每日屏障的"当天第一次"语义），保证每次修订可回滚
+    try:
+        _snapshot.freeze(cache_dir, reason=f"revision:{key}")
+    except Exception as exc:
+        print(f"[WARN] 修订前快照失败，拒绝接受修订 {key}: {exc}", flush=True)
+        return None, None
     inc_dates = set(inc["date"])
     merged = pd.concat([old[~old["date"].isin(inc_dates)], inc], ignore_index=True)
     merged = merged.sort_values("date").reset_index(drop=True)
@@ -541,6 +555,11 @@ def _merge_full_refresh(cached: pd.DataFrame, fresh: pd.DataFrame,
     new = fresh.copy()
     old["date"] = pd.to_datetime(old["date"])
     new["date"] = pd.to_datetime(new["date"])
+    if (old["date"].isna().any() or new["date"].isna().any() or
+            old["date"].duplicated().any() or new["date"].duplicated().any()):
+        return None, "全量或缓存存在缺失或重复日期"
+    if not new["date"].isin(old["date"]).any():
+        return None, "全量与缓存无重叠日期"
     old_min = old["date"].min()
     earlier = new[new["date"] < old_min]
     rest = new[new["date"] >= old_min]
@@ -557,15 +576,18 @@ def _merge_full_refresh(cached: pd.DataFrame, fresh: pd.DataFrame,
         if merged is None and allow_revisions:
             overlap_n = len(set(old["date"]) & set(rest["date"]))
             merged, rev = _accept_source_revisions(old, rest, key, cache_dir)
-            if merged is not None and len(rev or {}) > max(1, overlap_n // 2):
+            if len(rev or {}) > max(1, overlap_n // 2):
                 return None, (f"源端大规模历史重写（{len(rev)}/{overlap_n} 重叠 bar 被改），"
                               "非个别值纠错，拒绝自动接受；请人工核查数据源后受控处理")
             if merged is not None:
                 meta = {"revisions": rev}
         if merged is None:
             return None, reason
-    if not earlier.empty:
-        merged = pd.concat([earlier, merged], ignore_index=True)
+    missing = new[~new["date"].isin(merged["date"])]
+    if not missing.empty:
+        if is_raw_stock:
+            return None, "raw 原始基准禁止回填历史日期"
+        merged = pd.concat([missing, merged], ignore_index=True)
         merged = merged.sort_values("date").reset_index(drop=True)
     return merged, meta
 
@@ -1226,10 +1248,9 @@ def validate_constituent_provenance(metadata: dict,
     point-in-time backtest can opt in and avoid silently treating today's members as
     historical constituents.
 
-    P1-8：当前版本选股路径未接 PIT 闭环（加载器读全量 symbol 列，不按回测日过滤；
-    constituent_history.load_snapshot_as_of 无生产消费者），point_in_time_supported
-    恒 False——本门禁开启即必然 raise。报错必须如实说明并给可执行出口（关闭键），
-    不得引导"攒快照/导日期表"这类做了也无法通过门禁的无效操作。
+    当前静态成分加载路径读全量 symbol 列，不按回测日过滤。只有回测显式启用
+    ``universe_provenance.point_in_time`` 并使用 dated constituent timeline 后，
+    ``point_in_time_supported`` 才能为真。仅给静态缓存增加日期列不能通过本门禁。
     """
     if not require_point_in_time:
         return
@@ -1240,11 +1261,11 @@ def validate_constituent_provenance(metadata: dict,
     ]
     if missing:
         raise ValueError(
-            "要求 point-in-time 成分，但当前版本选股路径不支持 PIT: "
+            "要求 point-in-time 成分，但当前选股路径不支持 PIT: "
             + ", ".join(missing)
-            + "。成分加载器读取全量 symbol 列、不按回测日期过滤，缓存即便带生效日期字段"
-            "也不构成 PIT 选股（point_in_time_supported 恒为 False）——积累快照或导入"
-            "带生效日期的成分表都不能让本门禁通过，请勿做此无效操作。可执行出口："
+            + "。静态成分加载器读取全量 symbol 列、不按回测日期过滤，缓存即便带生效日期字段"
+            "也不构成 PIT 选股。仅积累快照或导入带生效日期的成分表不会自动改变静态加载路径。"
+            "可执行出口："
             "① 设 multifactor.universe_provenance.require_point_in_time=false（默认值），"
             "按最新成分运行，幸存者偏差边界已在报告 universe_metadata 中如实标注；"
             "② 确需 PIT 选股：待 load_snapshot_as_of 接入选股闭环（合入后跟进项）后再开启。"
@@ -1403,7 +1424,8 @@ def get_batch_daily(symbols: list[str], start: str = "2020-01-01",
 
 
 def get_index_daily(symbols: list[str], price_dfs: dict[str, pd.DataFrame],
-                    start: str = "2020-01-01") -> pd.DataFrame:
+                    start: str = "2020-01-01",
+                    membership_by_date: dict | None = None) -> pd.DataFrame:
     """
     由成分股价格合成指数日净值（等权，起点归1），用作回测基准的近似。
     比 akshare 的指数行情接口更稳，且与成分股数据口径一致。
@@ -1419,8 +1441,17 @@ def get_index_daily(symbols: list[str], price_dfs: dict[str, pd.DataFrame],
     if not rets:
         return pd.DataFrame()
     ret_df = pd.DataFrame(rets)
-    # 等权：每日截面均值收益
-    daily_ret = ret_df.mean(axis=1)
+    # 等权：每日截面均值收益。PIT 模式按当日可见成分筛选，缺失行情仍由
+    # pandas mean(skipna=True) 处理；默认 None 保持原固定成分口径。
+    if membership_by_date is None:
+        daily_ret = ret_df.mean(axis=1)
+    else:
+        values = []
+        for dt, row in ret_df.iterrows():
+            members = membership_by_date.get(pd.Timestamp(dt).normalize(), ())
+            columns = sorted(s for s in members if s in ret_df.columns)
+            values.append(row[columns].mean() if columns else np.nan)
+        daily_ret = pd.Series(values, index=ret_df.index, dtype="float64")
     daily_ret = daily_ret[daily_ret.index >= pd.Timestamp(start)]
     # 第一行 pct_change 为 nan，填 0 作为起点，并丢弃仍为 nan 的行
     daily_ret = daily_ret.fillna(0.0)

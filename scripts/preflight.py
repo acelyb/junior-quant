@@ -31,7 +31,7 @@ sys.path.insert(0, str(ROOT))
 
 import pandas as pd
 
-from jq_framework.config.loader import load_config
+from jq_framework.config.loader import load_config, use_config
 from jq_framework.data.fetchers import fetcher as F
 
 
@@ -48,6 +48,11 @@ def main() -> int:
                     help="覆盖率红线（默认 config data.min_batch_coverage=0.95）")
     args = ap.parse_args()
 
+    with use_config(args.config):
+        return _run(args)
+
+
+def _run(args) -> int:
     cfg = load_config(args.config)
     data_cfg = F._load_config()  # 尊重 QUANT_CACHE_DIR/QUANT_STRICT_CACHE 环境覆盖
     mf = cfg.get("multifactor", {})

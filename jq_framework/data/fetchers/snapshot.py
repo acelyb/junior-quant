@@ -68,6 +68,10 @@ def _resolve_dir(d: str | Path) -> Path:
     return p if p.is_absolute() else REPO_ROOT / p
 
 
+def is_snapshot_path(path: str | Path) -> bool:
+    return _resolve_dir(path).resolve().is_relative_to(snapshots_root().resolve())
+
+
 def _sha1_file(path: Path) -> str:
     h = hashlib.sha1()
     with open(path, "rb") as f:

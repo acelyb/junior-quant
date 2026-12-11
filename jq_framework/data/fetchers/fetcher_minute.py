@@ -159,7 +159,7 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
 
     # read_only：严格 cache-only。命中则读，跳过一切过期/增量/写逻辑；未命中直接失败，
     # 不允许在只读回测期间联网或写入分钟缓存。
-    if read_only:
+    if read_only or cfg.get("strict_cache"):
         if path.exists():
             return pd.read_parquet(path)
         raise _snapshot.StrictCacheMiss(
@@ -180,10 +180,10 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
             cached = pd.read_parquet(path)
             new = _fetch_throttled()
             if new is not None and not new.empty:
+                _rev = None
                 if cached is not None and not cached.empty:
                     merged, reason = _append_daily_increment(cached, new)
                     bridge_meta = None
-                    _rev = None
                     if merged is None:
                         # qfq/hfq 分钟除息重锚与日线同理：稳定比例 → 桥接旧历史
                         merged, bridge_meta = _bridge_adjusted_increment(

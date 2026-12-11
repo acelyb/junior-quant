@@ -46,15 +46,6 @@ from jq_framework.factors.composite import load_factor
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# P1-13：最近一次 build_production_factors 的**实际**行业中性化结果（进程内上下文）。
-# 训练器（private/experiments/train_ml_daily.py，submodule 不可改）先调装配再调
-# save_model_artifact，同进程内此值即训练时真值——落盘时补记进 meta，使加载侧
-# 能校验"训练后改 industry_neutral 静默换特征值语义"。walk_forward 审计路径不经过
-# 装配函数，由 capture_model 显式写入 meta（见 scripts/audit_ml_signal_contract.py）。
-# 复审 B-P1-1：记录的是注入成功与否的实际结果，不是 config 意图——read_only
-# 降级跳过中性化时若仍记 True，meta 撒谎、加载门放行偏斜模型。
-_LAST_INDUSTRY_NEUTRAL: bool | None = None
-
 
 def _fail(msg: str):
     """fail-loud：服务侧任何契约破坏直接退出进程，不静默降级（空仓/旧模型都是危险输出）。"""
@@ -198,12 +189,12 @@ def build_production_factors(cfg: dict, syms: list[str] | None = None,
     训练侧吞异常由 ic_redline 兜底；服务侧注入失败/覆盖不足 fail-loud（P1-12），
     read_only 降级+留痕。数据齐全时两侧装配逐字一致。
     """
-    global _LAST_INDUSTRY_NEUTRAL
     mf = cfg["multifactor"]
     # 先按"未中性化"置位，行业映射注入成功后才改 True（复审 B-P1-1）：
     # 上下文记录实际装配结果，read_only 降级时 meta 如实记 False，
     # 加载门 1c 会拒绝"未中性化模型 + 中性化 config"的偏斜组合。
-    _LAST_INDUSTRY_NEUTRAL = False
+    if diag is not None:
+        diag["industry_neutral"] = False
     factors = [(load_factor(spec), spec.get("weight", 1.0))
                for spec in _production_factor_specs(cfg)]
 
@@ -214,11 +205,16 @@ def build_production_factors(cfg: dict, syms: list[str] | None = None,
             print("拉取申万一级行业映射（用于行业中性化）...")
         try:
             industry_map = get_stock_industry_map(read_only=read_only)
+            if not industry_map:
+                raise ValueError("行业映射为空")
             for factor, _ in factors:
                 factor.industry_neutral = True
                 factor.set_industry_map(industry_map)
-            _LAST_INDUSTRY_NEUTRAL = True
+            if diag is not None:
+                diag["industry_neutral"] = True
         except Exception as e:
+            for factor, _ in factors:
+                factor.industry_neutral = False
             _injection_degraded("行业映射拉取失败，中性化被跳过", e, cfg, read_only,
                                 diag, "--industry",
                                 accept_hint="行业源确实不可用时显式关闭 "
@@ -308,11 +304,6 @@ def save_model_artifact(model, feature_names: list[str], meta: dict,
     """
     root = _artifact_root(models_dir)
     root.mkdir(parents=True, exist_ok=True)
-    # P1-13：补记训练时行业中性化开关（训练器 meta 不含此键；进程内上下文来自
-    # 紧邻的 build_production_factors 调用）。显式传入优先；无上下文（如审计
-    # capture_model 自行构造 meta）保持缺省，加载侧按"未记录"处理。
-    if "industry_neutral" not in meta and _LAST_INDUSTRY_NEUTRAL is not None:
-        meta = {**meta, "industry_neutral": bool(_LAST_INDUSTRY_NEUTRAL)}
     base_name = f"ml_h{int(meta['horizon'])}_{pd.Timestamp(meta['data_end']):%Y%m%d}"
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f")
     target = root / base_name

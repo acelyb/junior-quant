@@ -104,6 +104,7 @@ def get_futures_contract_daily(symbol: str, start: str | None = None,
     返回: DataFrame[date, open, high, low, close, volume, hold, settle]
     """
     cfg, path = _contract_cache("futures", symbol)
+    read_only = read_only or cfg.get("strict_cache", False)
     max_days = cfg.get("max_cache_days", 1)
     full_refresh_days = cfg.get("full_refresh_days", 30)
 
@@ -523,6 +524,7 @@ def get_roll_yield_series(var: str, start_day: str | None = None,
     导致 2018-2023 前段 carry_map 空、tsmom_carry 退化为纯 TSMOM；现改读样本起点，缺省回退 3 年）。
     """
     cfg, path = _contract_cache("carry", var)
+    read_only = read_only or cfg.get("strict_cache", False)
 
     # M4 源缺口短路：无 carry 源的品种（NO_CARRY_SOURCE）直接返回空，不逐日重拉。
     # 缺失缓存/缓存过期都会被 _need_refresh 判 True 触发 2018 起全量重拉——对无源品种
@@ -549,6 +551,12 @@ def get_roll_yield_series(var: str, start_day: str | None = None,
 
     # 全量路径（carry 是逐日调用，量小，直接全量重拉时间序列最稳，不做增量）
     df = _fetch_roll_yield_series(var, start_day, end_day)
+    if path.exists():
+        cached = pd.read_parquet(path)
+        if not cached.empty:
+            df, reason = _merge_full_refresh(cached, df, "", f"carry_{var}", path.parent)
+            if df is None:
+                raise DataFetchError(f"展期收益率刷新失败，已保留既有历史 {path.name}: {reason}")
     _atomic_write_parquet(path, df)
     return df
 
@@ -622,6 +630,7 @@ def get_roll_yield_bar(var: str, date: str | None = None,
     """
     # 东财源不稳定：封装为 series 再取单日，缓存单日结果
     cfg, path = _contract_cache("rybar", f"{var}_{date or ''}")
+    read_only = read_only or cfg.get("strict_cache", False)
     if read_only and path.exists():
         return pd.read_parquet(path)
     if read_only:
@@ -647,6 +656,7 @@ def get_futures_rules(date: str | None = None, read_only: bool = False) -> dict[
     缓存 1 天（交易所保证金/乘数很少变，按日刷新足够）。
     """
     cfg, path = _contract_cache("futures_rules", date or "latest")
+    read_only = read_only or cfg.get("strict_cache", False)
     max_days = cfg.get("max_cache_days", 1)
     if path.exists() and (read_only or not _need_refresh(path, max_days)):
         _df = pd.read_parquet(path)

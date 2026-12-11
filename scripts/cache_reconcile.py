@@ -109,7 +109,8 @@ def _diff_report(cached: pd.DataFrame, fresh: pd.DataFrame, adjust: str, key: st
         report["classification"] = "T1_identical"
         return report
     if adjust in ("qfq", "hfq"):
-        merged, meta = F._bridge_adjusted_increment(old, new, adjust)
+        merged, meta = F._bridge_adjusted_increment(
+            old, new[new["date"] >= old["date"].min()], adjust)
         if merged is not None:
             report["classification"] = "T2_stable_reanchor"
             report["bridge"] = meta
@@ -192,6 +193,9 @@ def main() -> int:
     path = F._cache_path(cache_dir, key)
     if not path.exists():
         print(f"缓存不存在: {path}（若为预热缺失，运行 python scripts/prewarm_cache.py）")
+        return 1
+    if (args.apply_revisions or args.rebase) and (cfg.get("strict_cache") or _snapshot.is_snapshot_path(path)):
+        print("冻结快照或严格缓存模式只支持只读诊断")
         return 1
     cached = pd.read_parquet(path)
     # 源端拉取失败要给人话出口，不是裸 traceback（复审 C-P2-1）：退市股/到期合约
