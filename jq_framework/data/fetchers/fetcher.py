@@ -1449,7 +1449,7 @@ def get_index_daily(symbols: list[str], price_dfs: dict[str, pd.DataFrame],
         values = []
         for dt, row in ret_df.iterrows():
             members = membership_by_date.get(pd.Timestamp(dt).normalize(), ())
-            columns = [s for s in members if s in ret_df.columns]
+            columns = sorted(s for s in members if s in ret_df.columns)
             values.append(row[columns].mean() if columns else np.nan)
         daily_ret = pd.Series(values, index=ret_df.index, dtype="float64")
     daily_ret = daily_ret[daily_ret.index >= pd.Timestamp(start)]

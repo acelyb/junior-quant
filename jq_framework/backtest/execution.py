@@ -118,7 +118,7 @@ def vol_relative_weights(
 
 
 def execute_stock_open(holdings, target, deferred_sales, date, prices, risk, buy_fee, sell_fee,
-                       *, reinvest_stop_loss=True, reinvest_take_profit=True):
+                       *, reinvest_stop_loss=True, reinvest_take_profit=True, eligible_buys=None):
     """Execute a single-layer open. Fill amounts use pre-fee open NAV as numeraire.
 
     A new target supersedes outstanding reductions. Between baskets only those
@@ -192,6 +192,8 @@ def execute_stock_open(holdings, target, deferred_sales, date, prices, risk, buy
 
     orders = []
     for symbol, weight in increases.items():
+        if eligible_buys is not None and symbol not in eligible_buys:
+            continue
         if weight > 0 and budget > 0 and symbol not in blocked_stops:
             price = fill_price(symbol, "buy")
             if price is not None:

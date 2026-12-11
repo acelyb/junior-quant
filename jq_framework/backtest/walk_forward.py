@@ -405,7 +405,7 @@ class _SeedEnsemble:
 
 
 def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=None,
-                    pool_selector=None):
+                    pool_selector=None, *, label_end_days=None):
     """训练段特征/标签矩阵构建（P1-3 抽取，2026-10-21：ML 与 ridge 两训练档共用唯一实现）。
 
     自 _train_ml_model 原样语句迁移（含注释），语句零改动——ML 路径字节级不变由钉住
@@ -433,6 +433,7 @@ def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     # 对齐所有股票日期轴（同 calc_factor_ic 口径）
     all_dates = sorted(set().union(*[set(df["date"]) for df in train_price_dfs.values()
                                      if not df.empty]))
+    calendar_index = {d: i for i, d in enumerate(all_dates)} if label_end_days is not None else {}
     sym_data = {}
     for sym, df in train_price_dfs.items():
         if df.empty:
@@ -443,7 +444,11 @@ def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     feat_rows = []
     label_rows = []
     row_day_idx = []  # 每行对应的采样日序号（i 在采样循环里的值），供验证集按日切分+留 gap
-    for i in range(0, len(all_dates) - horizon, freq):
+    # Earlier quotes remain available to rolling features. Only labelled samples
+    # and the sampling grid start at the requested date.
+    sample_start = ml_cfg.get("sample_start")
+    first = bisect_left(all_dates, pd.Timestamp(sample_start)) if sample_start is not None else 0
+    for i in range(first, len(all_dates) - horizon, freq):
         date = all_dates[i]
         # 截到 date 的数据（位置切片，含 date 行——与 calc_factor_ic 的 sub 同口径）
         current = {}
@@ -486,7 +491,6 @@ def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
         fe_state = fe_cfg["state"] if fe_cfg is not None else False
         day_state = state_values(current) if fe_state else None
         # 各 symbol 未来收益
-        date_idx = all_dates.index(date)
         for sym, d in sym_data.items():
             if sym not in current:
                 continue
@@ -506,6 +510,8 @@ def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
             feat_rows.append(row)
             label_rows.append(fr)
             row_day_idx.append(i)
+            if label_end_days is not None:
+                label_end_days.append(calendar_index[closes.index[pos + horizon]])
 
     if len(feat_rows) < int(ml_cfg.get("min_samples", 500)):
         diag = {"status": "empty", "reason": "insufficient_samples", "n_samples": len(feat_rows)}
@@ -592,7 +598,7 @@ def _ml_seeds(ml_cfg: dict) -> list[int]:
 
 
 def _train_ml_model_cv(X, y, feature_names, row_day_idx, horizon,
-                       ml_cfg, cv_cfg, sel_diag=None):
+                       ml_cfg, cv_cfg, sel_diag=None, label_end_days=None):
     """M1 早停/超参 CV 化（计划§八 M1，2026-10-23 预登记）：扩窗式时序分块 CV 在小网格
     上选超参与等效轮数，替换"单片噪声验证集早停"——正则化强度不再由窗口末段 20% 单片
     验证集的噪声决定（病灶1：收缩旋钮被噪声拧）。
@@ -624,6 +630,7 @@ def _train_ml_model_cv(X, y, feature_names, row_day_idx, horizon,
     n_estimators = int(ml_cfg.get("n_estimators", 300))
 
     rdi = np.asarray(row_day_idx)
+    ends = rdi + horizon if label_end_days is None else np.asarray(label_end_days)
     blocks = np.array_split(np.unique(rdi), n_folds + 1)
     base = _ml_base_params(ml_cfg, cv_seed)
 
@@ -637,7 +644,7 @@ def _train_ml_model_cv(X, y, feature_names, row_day_idx, horizon,
             val_days = blocks[k]
             min_val_day = int(val_days.min())
             val_mask = np.isin(rdi, val_days.tolist())
-            train_mask = (~val_mask) & (rdi <= min_val_day - horizon)
+            train_mask = (~val_mask) & (ends <= min_val_day)
             if train_mask.sum() < 1 or val_mask.sum() < 1:
                 fold_scores.append(float("nan"))
                 fold_rounds.append(0)
@@ -726,9 +733,10 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     import lightgbm as lgb
 
     # 特征/标签构建（P1-3 抽取至 _build_train_xy，语句原样迁移；ridge 档同源复用）
+    label_end_days = []
     X, y, feature_names, row_day_idx, _empty_diag = _build_train_xy(
         train_price_dfs, factors, horizon, ml_cfg, series_caches,
-        pool_selector=pool_selector)
+        pool_selector=pool_selector, label_end_days=label_end_days)
     if _empty_diag is not None:
         return None, feature_names, _empty_diag  # 样本不足，该窗口 ML 退化为空仓
 
@@ -755,7 +763,7 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
         _cv_min_days = int(cv_cfg.get("min_days", 48))
         if len(rdi_arr) and len(np.unique(rdi_arr)) >= _cv_min_days:
             return _train_ml_model_cv(X, y, feature_names, row_day_idx, horizon,
-                                      ml_cfg, cv_cfg, sel_diag)
+                                      ml_cfg, cv_cfg, sel_diag, label_end_days=label_end_days)
         print(f"    [M1-cv] 采样日不足（{len(np.unique(rdi_arr))} < {_cv_min_days}），"
               f"该窗口回退现行末段验证集路径", flush=True)
 
@@ -777,7 +785,8 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
             val_mask = np.isin(rdi, list(val_days))
             # gap：训练集排除与验证集最早日相距 < horizon 的采样日（标签重叠窗口）
             min_val_day = min(val_days)
-            train_mask = (~val_mask) & (rdi <= min_val_day - horizon)
+            # Ten observed bars can span more than ten market sessions during a halt.
+            train_mask = (~val_mask) & (np.asarray(label_end_days) <= min_val_day)
             if train_mask.sum() >= int(ml_cfg.get("min_samples", 500)) and val_mask.sum() >= 1:
                 X_tr, y_tr = X[train_mask], y[train_mask]
                 X_val, y_val = X[val_mask], y[val_mask]
@@ -1095,6 +1104,10 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     if pit_enabled:
         pit_dir = provenance_cfg.get("snapshot_dir", "data/constituent_snapshots")
         pit_start = pd.Timestamp(bt["start"]) - pd.Timedelta(days=int(train_days * 1.6))
+        sample_start = (wf_cfg.get("ml") or {}).get("sample_start")
+        oos = bt.get("oos_start") or wf_cfg.get("oos_start")
+        if weighting in ("ml", "ridge") and sample_start is not None and oos is not None:
+            pit_start = max(pit_start, min(pd.Timestamp(sample_start), pd.Timestamp(oos)))
         pit_dates = pd.date_range(pit_start.normalize(), pd.Timestamp(bt["end"]).normalize(), freq="D")
         selection_timeline, selection_meta = load_membership_timeline(universe, pit_dates, pit_dir)
         benchmark_timeline, benchmark_meta = load_membership_timeline(bench_name, pit_dates, pit_dir)
@@ -1698,6 +1711,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             if ml_model is not None:
                 entry["ml_feature_importance"] = dict(
                     zip(feature_names, ml_model.feature_importance(importance_type="gain").tolist()))
+            if "best_iter_by_seed" in _ml_diag:
+                entry["ml_best_iter_by_seed"] = {**_ml_diag["best_iter_by_seed"], **_ml_diag.get("dropped_by_seed", {})}
             if weighting == "ridge":
                 entry["ridge_alpha"] = _ml_diag.get("alpha")  # CV 选中的正则强度（P1-3 诊断）
             direction_log.append(entry)
@@ -1979,6 +1994,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             # close-to-open return even if a stop or rebalance sells them at
             # today's open.
             pre_trade_holdings = holdings
+            members = selection_timeline[pd.Timestamp(date).normalize()] if selection_timeline is not None else None
             new_weights = None
             if pending_trade is not None:
                 new_syms = pending_trade
@@ -1994,18 +2010,24 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 if market_timer.enabled and new_syms:
                     market_mult = market_timer.get_multiplier(date)
                     new_weights = {s: w * market_mult for s, w in new_weights.items()}
+                if members is not None:
+                    new_weights = {s: w for s, w in new_weights.items() if s in members}
                 if attribution:
                     # Retain the submitted basket, including orders blocked at the open.
                     attribution_log.setdefault("rebalance_orders", []).append(
                         {"date": date, "window": wi, "weights": new_weights.copy()})
             holdings, deferred_sales, fills, day_cost, rejected = execute_stock_open(
                 pre_trade_holdings, new_weights, deferred_sales, date, valid, risk, cost_buy, cost_sell,
-                reinvest_stop_loss=reinvest_stop_loss, reinvest_take_profit=reinvest_take_profit)
+                reinvest_stop_loss=reinvest_stop_loss, reinvest_take_profit=reinvest_take_profit, eligible_buys=members)
             rejected_sells += rejected["sell"]
             rejected_buys += rejected["buy"]
             total_cost += day_cost
+            if attribution and fills:
+                attribution_log.setdefault("open_fills", []).extend(
+                    {"date": date, "symbol": sym, "side": side, "weight": amount, "price": price}
+                    for sym, side, amount, price, _ in fills)
             if pending_trade is not None:
-                turnovers.append(compute_turnover(pending_trade, list(pre_trade_holdings)))
+                turnovers.append(compute_turnover(list(new_weights), list(pre_trade_holdings)))
                 pending_trade = None
             for symbol, side, amount, price, reason in fills:
                 if side != "sell":

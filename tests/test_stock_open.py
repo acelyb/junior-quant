@@ -81,6 +81,14 @@ class StockOpenTest(unittest.TestCase):
         self.assertAlmostEqual((1 - both_cash["hold"]["weight"]) * (1 - fee), .4 + .4 * .998)
         self.assertEqual(run(True, {"hold": 1.}), run(False, {"hold": 1.}, False))
 
+        # On an interim risk exit only a still-eligible survivor may receive proceeds.
+        prices["removed"] = prices["hold"].copy()
+        book["removed"] = dict(book["hold"])
+        positions, _, fills, fee, _ = execute_stock_open(
+            book, None, {}, dates[1], prices, risk, .001, .002, eligible_buys={"hold"})
+        self.assertEqual([symbol for symbol, side, *_ in fills if side == "buy"], ["hold"])
+        self.assertAlmostEqual(positions["removed"]["weight"] * (1 - fee), .2)
+
     def test_locked_existing_position_and_superseded_sale(self):
         dates = pd.bdate_range("2020-01-02", periods=3)
         price = pd.DataFrame({"date": dates, "open": [100., 100., 110.], "close": [100., 100., 110.],
