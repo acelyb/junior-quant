@@ -1317,13 +1317,16 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         if verbose:
             print("拉取基本面数据（估值+财务）注入基本面因子 ...")
         try:
-            fund_data = build_fundamental_data(all_syms, progress=verbose, read_only=read_only)
+            fund_options = {"allow_partial_cache": True} if bt.get("allow_partial_financial_cache") else {}
+            fund_data = build_fundamental_data(all_syms, progress=verbose, read_only=read_only, **fund_options)
             for factor, _ in factors:
                 factor.set_fundamental_data(fund_data)
             if verbose:
                 ok = sum(1 for v in fund_data.values() if v is not None and not v.empty)
                 print(f"  基本面数据: {ok}/{len(all_syms)} 只股票就绪")
         except Exception as e:
+            if bt.get("allow_partial_financial_cache"):
+                raise
             print(f"[WARN] 基本面数据拉取失败，基本面因子将返回 None（特征降级）: {e}",
                   flush=True)
 
