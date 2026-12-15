@@ -20,15 +20,15 @@ class CashWindowTest(unittest.TestCase):
         prices = {s: pd.DataFrame({"date": dates, "open": 100., "close": 100.}) for s in ("A", "B", "C")}
         prices["B"].loc[7, "close"] = 105.
         for layered in (False, True):
-            for counter, next_signal in ((None, 10), (0, 10), (3, 7)):
+            for counter, next_signal in ((None, 10), (0, 11), (4, 7)):
                 with self.subTest(layered=layered, counter=counter), ExitStack() as mocks:
                     factor = Factor("slow")
                     cfg = {"multifactor": {
                         "universe": "u", "benchmark": "u",
                         "backtest": {"start": str(dates[0].date()), "end": str(dates[-1].date()),
                                      "cost": {"commission": 0, "stamp_duty": 0, "slippage": 0}},
-                        "select": {"top_n": 1, "rebalance_days": 3}, "factors": {"slow": {"weight": 1}},
-                        "layers": {"enabled": layered, "slow": {}, "base": {"top_n": 1, "rebalance_days": 3}},
+                        "select": {"top_n": 1, "rebalance_days": 4}, "factors": {"slow": {"weight": 1}},
+                        "layers": {"enabled": layered, "slow": {}, "base": {"top_n": 1, "rebalance_days": 4}},
                         "risk": {"stop_loss": None, "take_profit": None, "target_vol": None},
                     }}
                     signals = []
