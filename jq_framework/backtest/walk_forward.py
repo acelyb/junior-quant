@@ -46,6 +46,7 @@ from jq_framework.risk.cppi import CPPITimer
 from jq_framework.risk.vol_target import VolTargetTimer
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
+from jq_framework.backtest.performance import closing_nav_stats, print_performance
 from jq_framework.backtest.execution import execute_stock_open, execution_returns, vol_relative_weights
 
 # 训练段 IC 计算的并行化：各因子 IC 互相独立，多进程并行（线程因 GIL 在纯 Python
@@ -2261,36 +2262,13 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
 
 
 def _stats(nav_series, bench_series, verbose):
-    nav_df = pd.DataFrame(nav_series).set_index("date")
-    bench_df = pd.DataFrame(bench_series).set_index("date")
-    if nav_df.empty:
-        return {"total_return": 0, "ann_return": 0, "max_drawdown": 0, "sharpe": 0,
-                "excess_annual": 0, "n_days": 0}
-    daily_ret = nav_df["nav"].pct_change().dropna()
-    bench_ret = bench_df["nav"].pct_change().dropna()
-    n_years = len(nav_df) / 252
-    total_ret = nav_df["nav"].iloc[-1] / nav_df["nav"].iloc[0] - 1
-    ann_ret = (1 + total_ret) ** (1 / n_years) - 1 if n_years > 0 else 0
-    bench_total = bench_df["nav"].iloc[-1] / bench_df["nav"].iloc[0] - 1
-    bench_ann = (1 + bench_total) ** (1 / n_years) - 1 if n_years > 0 else 0
-    peak = nav_df["nav"].cummax()
-    max_dd = (nav_df["nav"] / peak - 1).min()
-    sharpe = (daily_ret.mean() * 252 - 0.02) / (daily_ret.std() * np.sqrt(252)) if daily_ret.std() > 0 else 0
-    bench_sharpe = (bench_ret.mean() * 252 - 0.02) / (bench_ret.std() * np.sqrt(252)) if bench_ret.std() > 0 else 0
-    result = {"total_return": total_ret, "ann_return": ann_ret,
-              "bench_total": bench_total, "bench_ann": bench_ann,
-              "excess_annual": ann_ret - bench_ann, "max_drawdown": max_dd,
-              "sharpe": sharpe, "bench_sharpe": bench_sharpe, "n_days": len(nav_df)}
+    result = closing_nav_stats(nav_series, bench_series)
     if verbose:
         print("\n" + "=" * 50)
         print("  滚动样本外回测（walk-forward）绩效")
         print("=" * 50)
         print(f"  样本外天数   : {result['n_days']}")
-        print(f"  累计收益     : 组合 {total_ret:+.2%}  | 基准 {bench_total:+.2%}")
-        print(f"  年化收益     : 组合 {ann_ret:+.2%}  | 基准 {bench_ann:+.2%}")
-        print(f"  超额年化     : {ann_ret - bench_ann:+.2%}")
-        print(f"  最大回撤     : {max_dd:.2%}")
-        print(f"  夏普比率     : 组合 {sharpe:.2f}  | 基准 {bench_sharpe:.2f}")
+        print_performance(result)
     return result
 
 
