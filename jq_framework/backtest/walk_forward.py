@@ -1041,7 +1041,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                      valid_min: dict[str, pd.DataFrame] | None = None,
                      persist_nav: str | os.PathLike | None = None,
                      model_callback=None, *, reinvest_stop_loss: bool = True,
-                     reinvest_take_profit: bool = True, ml_min_history_bars: int = 0) -> dict:
+                     reinvest_take_profit: bool = True, ml_min_history_bars: int = 0,
+                     rebalance_counter_at_refit: int | None = None) -> dict:
     """
     运行滚动样本外回测。
 
@@ -1067,6 +1068,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     reinvest_stop_loss: 单层开盘成交研究参数。False 时非调仓日的止损净款留至下次调仓。
     reinvest_take_profit: 同一执行路径对止盈净款的独立开关。
     ml_min_history_bars: ML 研究参数。在信号日收盘打分后，按当时可见日线根数过滤选股候选。
+    rebalance_counter_at_refit: 研究对照。在第二个及以后的测试窗口起点设置已过的调仓日数。
+        默认跨窗累计。设为 0 重新计时，设为调仓间隔则首个测试日收盘到期。
     model_callback: 可选审计回调，ML 窗口训练后以 window/model/feature_names/train_end
         关键字调用。调用方可逐窗落盘，不在结果中累积模型；缺省 None 无额外开销。
     valid_min: 分钟级数据 {symbol: df}，供执行层 open_strength 过滤用。
@@ -1081,6 +1084,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 提前解析 weighting（原在 line ~386 解析；提前到此处供 ML 宽训练池分支判断），
     # line ~386 处删除重复赋值，保持单一来源。
     weighting = wf_cfg.get("weighting", "static")
+    if rebalance_counter_at_refit is not None and (
+            type(rebalance_counter_at_refit) is not int or rebalance_counter_at_refit < 0):
+        raise ValueError("rebalance_counter_at_refit must be a nonnegative integer or None")
     if ml_min_history_bars < 0 or (ml_min_history_bars and weighting != "ml"):
         raise ValueError("ml_min_history_bars requires a nonnegative minimum and ML weighting")
 
@@ -1675,6 +1681,10 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             yield date, marked
 
     for wi, (train_dates, test_dates) in enumerate(windows):
+        if wi > 0 and rebalance_counter_at_refit is not None:
+            days_since_rebal = rebalance_counter_at_refit
+            for st in lstate.values():
+                st["days_since_rebal"] = rebalance_counter_at_refit
         # --- 训练：在训练段算各因子方向（linear）/ 训练 ML 模型（ml）---
         train_end = train_dates[-1]
         # 逐窗基准起点快照（防重复原则1：逐窗落盘）。训练段不推进 bench_nav，
