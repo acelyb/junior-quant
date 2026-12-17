@@ -1,6 +1,6 @@
 ---
 name: jq-workflow
-description: 在 junior-quant 中编写或审查 Python 代码、创建分支、准备提交、推送、检查 GitHub PR 冲突或合入时使用。包含 Google Python 风格、公开内容边界和模块化提交规范。
+description: 在 junior-quant 中编写或审查 Python 代码、创建分支、准备提交、推送、创建 PR/MR、检查冲突或合入时使用。包含 Google Python 风格、公开内容边界和模块化提交规范。
 ---
 
 # 工作范围与提交检查
@@ -21,20 +21,41 @@ description: 在 junior-quant 中编写或审查 Python 代码、创建分支、
 
 ## 从新分支到合入
 
-一次任务用一个短期分支。独立任务通常合入 `main`，依赖未合入的修复时先合入对应修复分支，验证后再单独发起修复分支到 `main` 的 PR。核验时报告结果，推送、创建或合并 PR、改写已发布历史按用户明确指示执行。
+按用户明确指定的范围执行。一次可授权多项操作，做到最后一项就停；“继续”沿用已有授权，不扩大范围。
 
-1. **确定起点。** 检查 `git status -sb`，保留已有工作。用 `git fetch --no-recurse-submodules origin` 更新远端跟踪引用。在干净的工作区执行 `git switch --no-track -c <新分支> origin/<目标分支>`。已合入的短期分支留作历史，下次从最新目标新建分支。
-2. **逐项提交。** 按下文检查公开边界、测试和提交信息。分开提交独立改动。涉及版本依赖时，先完成上游合入，核实目标分支中实际生效的版本，再单独提交依赖更新。GitHub 的 `Rebase and merge` 会给提交分配新编号。
-3. **推送前检查。** 刷新远端引用后，运行 `git rev-list --left-right --count origin/<目标分支>...HEAD`。左侧是落后的提交数，右侧是新增数。用 `git log --merges origin/<目标分支>..HEAD` 查分支内的合并提交，`git diff --stat origin/<目标分支>...HEAD` 核对范围。目标有新提交或历史分叉时先检查变化及冲突。需要重整已发布历史时，优先从最新目标新建替代分支，按模块移入预期改动，核对差异并重跑测试。
-4. **推送和开 PR。** 用 `git push -u origin <新分支>` 发布。GitHub 的 `base` 选接收改动的目标分支，`compare` 选刚推送的新分支。在 `Files changed` 复核改动，填写变更内容和验证结果。已有 PR 时推送到同一源分支会更新该 PR。
-5. **核实能否合入。** 用 `gh repo view --json mergeCommitAllowed,rebaseMergeAllowed,squashMergeAllowed` 确认允许的按钮。当前仓库仅开放 `Rebase and merge`，按下方命令核对 `base`、`head` 和 `rebaseable`。该字段为 `null` 时稍后重查，为 `false` 时先解决逐笔重放的冲突。`mergeable=true` 只说明普通合并可行。确认 `rebaseable=true`、所需检查和审批通过后，选择 `Rebase and merge`，再点 `Confirm rebase and merge`。
-6. **合入后核对。** 再次抓取远端，检查 PR 显示 `Merged`，用 `git log -1 --oneline origin/<目标分支>` 核对目标版本。记录实际合入的提交号。替代 PR 合入后再关闭被替代的 PR。仓库可自动删除源分支，下一轮从目标分支重新开始。
+| 用户指令 | 执行到哪一步 |
+| --- | --- |
+| 修改、测试 | 在开发分支完成修改和验证，保留本地差异，不自动提交。 |
+| 提交 | 只在本地提交。 |
+| 推送、提交并推送 | 仅推送对应开发分支；要求提交时先提交。已有同源 PR 会随之更新，不新建或合并 PR。 |
+| 创建 PR/MR | 为已推送的分支创建或复用 PR，填写变更和验证结果，检查后返回链接。若还需推送且未获授权，先说明缺口。 |
+| 准备合入、检查能否合入或有无冲突 | 只检查并报告差异、冲突和检查状态，不据此创建或合并 PR。 |
+| 确认合入 | 仅合并用户明确确认的 PR 到指定目标分支。 |
+
+`main` 默认只通过 PR/MR 合入。无冲突、CI 通过、审批通过或平台允许合并都不能代替用户确认。未经确认不得合入或启用自动合并。直接推送 `main` 或删除远端分支均需单独明确授权；合入后不主动删除源分支。
+
+### 保留每一笔提交
+
+- 独立改动分开提交，修正或撤销时追加提交。不得擅自压缩、丢弃、重排或改写已有提交。授权 PR 变基合入不等于授权本地改写历史或强推。推送已有分支前确认远端旧分支头是本地新分支头的祖先。
+- GitHub PR 只用 `Rebase and merge`，允许 SHA 改变，每笔提交须按原顺序独立保留。禁止 `Squash and merge` 和 `Create a merge commit`。若仓库规则不允许逐笔变基或 PR 的 `rebaseable` 不是 `true`，先停下核查，不换用其他方式。
+- **合入前**刷新远端引用，在本地保留已核对的 PR 源提交，记录目标和源 SHA。用 `git log --reverse --format='%H %B' <目标SHA>..<源SHA>` 和 PR 提交列表核对数量、顺序、完整提交信息及逐笔改动。发现待合入的本地提交尚未推送、源版本变化、合并提交或可能被跳过的空提交、重复补丁时，先查清再合入。
+- **合入后**重新抓取远端，确认 PR 为 `Merged`。从已合入 PR 的 `merge_commit_sha` 定位变基后的末笔提交，确认它在目标分支历史中。用 `git range-diff <目标SHA>..<源SHA> <实际起点>..<末笔SHA>` 比对新旧序列；实际起点是本次变基首笔提交的父提交。核对笔数、顺序、完整提交信息和每笔补丁一一对应，无额外合并提交。若目标分支并发更新，须区分其他改动，不能直接取最新的若干笔代替本次范围。
+- 无法确定范围或发现缺失、压缩、额外提交或未解释的差异时，报告并停止后续发布和清理，保留本地源历史。获准删除分支时，先核对其最新版本仍是已验证的源版本，避免误删新增提交。
+
+### 开发和发布
+
+1. **新任务。** 保留已有工作，执行 `git fetch --no-recurse-submodules origin`。除非用户指定其他基线，在干净的工作区用 `git switch --no-track -c <新分支> origin/main` 创建短期分支。继续已有任务时先核实当前开发分支。
+2. **提交与推送前检查。** 按下文检查公开边界、测试和提交信息。推送前刷新远端引用，用 `git rev-list --left-right --count origin/<目标分支>...HEAD` 查看落后数和新增数，用 `git log --merges origin/<目标分支>..HEAD` 和 `git diff --stat origin/<目标分支>...HEAD` 核对历史与范围。目标有更新或历史分叉时先检查变化及冲突。不要为同步目标分支额外创建合并提交。
+3. **发布开发分支。** 获准推送后核对源分支，用 `git push -u origin <开发分支>` 发布。涉及依赖时，确认所引用的版本已可从上游获取。
+4. **创建 PR。** 获准后核对 GitHub 的 `base` 是目标分支、`compare` 是已推送的开发分支，在 `Files changed` 复核改动。说明依赖关系，公开描述遵守下文的内容边界。
+5. **检查合入条件。** 用 `gh repo view --json rebaseMergeAllowed` 核实允许变基，再核对分支规则、PR 源和目标、检查与审批。下方查询中 `rebaseable` 为 `null` 时稍后重查，为 `false` 时报告无法逐笔变基。`mergeable=true` 不能替代该检查。
+6. **执行与核验。** 用户明确确认合入后，复核 PR 和目标分支。若平台要求排队或自动合并，先停下核查，不能自行启用。否则用 `gh pr merge <编号> --rebase --match-head-commit <源SHA>` 锁定已核对的源版本，再按上文逐笔验收。仓库可能自动删除源分支；关闭被替代的 PR 也需用户明确指示。
 
 在仓库目录中执行以下命令，把 `123` 换成 PR 编号。未安装 GitHub CLI 时在 PR 页面核对分支、检查结果和合并按钮提示。
 
 ```bash
 gh api 'repos/{owner}/{repo}/pulls/123' \
-  --jq '{base: .base.ref, head: .head.ref, mergeable, rebaseable, mergeable_state}'
+  --jq '{base: .base.ref, base_sha: .base.sha, head: .head.ref, head_sha: .head.sha, mergeable, rebaseable, merged, merge_commit_sha}'
 ```
 
 ## 公开内容边界
