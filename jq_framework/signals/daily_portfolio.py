@@ -143,7 +143,8 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
                         positions: dict[str, dict] | None = None,
                         as_of: str | pd.Timestamp | None = None,
                         data_start: str | pd.Timestamp | None = None,
-                        factor_weights: dict[str, float] | None = None) -> dict:
+                        factor_weights: dict[str, float] | None = None,
+                        price_dfs: dict[str, pd.DataFrame] | None = None) -> dict:
     """
     计算今日目标持仓。
 
@@ -175,13 +176,14 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
 
     if verbose:
         print(f"拉取 {universe} 成分股日线 ...")
-    syms = get_index_constituents(universe, read_only=read_only)
     # 起点必须与训练器逐字相同（serving_train_start）：缓存键含起点，起点不同即读到
     # 另一份刷新节奏独立的文件，信号会在无告警的情况下陈旧（2026-10-29 修：原实现
     # 走默认 2020-01-01，读到停在 10-09 的旧键，而生产键已到 10-28）。
     fetch_start = data_start or serving_train_start(cfg)
-    price_dfs = get_batch_daily(syms, start=str(fetch_start),
-                                progress=verbose, read_only=read_only)
+    if price_dfs is None:
+        syms = get_index_constituents(universe, read_only=read_only)
+        price_dfs = get_batch_daily(syms, start=str(fetch_start),
+                                    progress=verbose, read_only=read_only)
     price_dfs = {s: d for s, d in price_dfs.items() if d is not None and not d.empty}
     if as_of is not None:
         cutoff = pd.Timestamp(as_of)
