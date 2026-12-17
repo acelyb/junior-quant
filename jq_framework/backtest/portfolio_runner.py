@@ -23,6 +23,7 @@ from jq_framework.data.fetchers.fetcher import (get_index_constituents, get_batc
 from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
 from jq_framework.factors.composite import load_factor, composite_score, select_portfolio, compute_turnover
 from jq_framework.risk.timing import MarketTimer
+from jq_framework.backtest.rebalance import rebalance_due, rebalance_interval
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
 from jq_framework.backtest.execution import execution_returns, vol_relative_weights
@@ -140,8 +141,8 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     # 持仓状态：{symbol: {"weight":权重, "entry_price":买入价, "entry_date":买入日}}
     holdings: dict[str, dict] = {}
     pending_trade: list[str] | None = None  # T日产生、T+1开盘执行的信号
-    days_since_rebal = 0  # 距上次重算信号的天数（rebalance_days 控制换仓频率）
-    rebalance_days = max(1, int(mf["select"].get("rebalance_days", 1)))
+    last_signal_session = None
+    rebalance_days = rebalance_interval(mf["select"], universe)
     nav = 1.0
     bench_nav = 1.0
     nav_series = []
@@ -266,7 +267,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
         bench_series.append({"date": date, "nav": bench_nav})
 
         # --- (d) 当日收盘产生信号（次日开盘执行，rebalance_days 控制换仓频率）---
-        if days_since_rebal >= rebalance_days or not holdings:
+        if rebalance_due(i, last_signal_session, rebalance_days):
             current = {s: df[df["date"] <= date] for s, df in valid.items()
                        if (df["date"] <= date).any()}
             # 打分域口径（2026-09-24 审计#11，与 walk_forward 同修）：valid 含 benchmark
@@ -274,6 +275,9 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
             # benchmark 不相交的池（csi500/csi1000 + csi300 基准）会选出池外大盘股。
             current = {s: d for s, d in current.items() if s in set(syms)}
             score = composite_score(current, factors, combine_cfg=combine_cfg)
+            score = score.dropna()
+            if score.empty:
+                continue  # 没有名单，下一个收盘继续尝试
             new_syms = select_portfolio(score, top_n, list(holdings.keys()), buffer)
             # 执行层过滤：链式 volume_surge → open_strength（T 日收盘信号 → T+1 开盘成交）。
             # 无归因 hook，直接改 new_syms；turnovers 在过滤后算，反映过滤后实际换手。
@@ -313,10 +317,9 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
             if i > 0:
                 turnovers.append(compute_turnover(new_syms, list(holdings.keys())))
             pending_trade = new_syms
-            days_since_rebal = 0
+            last_signal_session = i
         else:
             pending_trade = None  # 非调仓日不换仓，保持现持仓
-            days_since_rebal += 1
 
     # 6. 绩效统计
     result = _stats(nav_series, bench_series, turnovers, verbose)

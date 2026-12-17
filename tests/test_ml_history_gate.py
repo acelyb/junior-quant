@@ -84,7 +84,7 @@ class MLHistoryGateTest(unittest.TestCase):
             control = run(0)
             observed.clear()
             filtered = run(21)
-        self.assertEqual(observed[:2], [(21, 20), (23, 21)])
+        self.assertEqual(observed[:3], [(21, 20), (22, 20), (23, 21)])
         self.assertEqual(control["attribution_log"]["rebalance_orders"][0]["weights"], {"young": 1.})
         orders = {r["date"]: r["weights"] for r in filtered["attribution_log"]["rebalance_orders"]}
         self.assertEqual(orders[dates[21]], {"old": 1.})

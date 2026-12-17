@@ -19,9 +19,10 @@ class StockOpenTest(unittest.TestCase):
         prices["A"].loc[4, ["open", "close"]] = 94.   # stop fills
         prices["B"] = prices["B"].drop(5)              # ordinary exit has no quote
         factor = Factor("test")
+        # 两日调仓，使止损发生在非调仓日，再检查受阻卖单的重试。
         cfg = {"multifactor": {
             "universe": "u", "benchmark": "u", "factors": {"test": {"weight": 1}},
-            "select": {"top_n": 3, "rebalance_days": 1, "turnover_buffer": 0},
+            "select": {"top_n": 3, "rebalance_days": 2, "turnover_buffer": 0},
             "risk": {"stop_loss": 0.05, "take_profit": None, "target_vol": None},
             "backtest": {"start": str(dates[0].date()), "end": str(dates[-1].date()),
                          "cost": {"commission": .001, "stamp_duty": .002, "slippage": 0}},

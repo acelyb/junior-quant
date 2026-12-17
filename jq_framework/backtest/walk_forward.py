@@ -44,6 +44,7 @@ from jq_framework.risk.manager import RiskManager
 from jq_framework.risk.timing import MarketTimer
 from jq_framework.risk.cppi import CPPITimer
 from jq_framework.risk.vol_target import VolTargetTimer
+from jq_framework.backtest.rebalance import rebalance_due, rebalance_interval
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
 from jq_framework.backtest.execution import execute_stock_open, execution_returns, vol_relative_weights
@@ -1434,8 +1435,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 见 [[rebalance-frequency-csi1000-breakthrough]]/[[rebalance-frequency-cross-pool-csi500]]），
     # 否则回退全局 rebalance_days。默认未配=旧行为零回归。
     _rebal_override = mf["select"].get("rebalance_by_universe") or {}
-    rebalance_days = max(1, int(_rebal_override.get(
-        universe, mf["select"].get("rebalance_days", 1))))
+    rebalance_days = rebalance_interval(mf["select"], universe)
     if verbose:
         print(f"  调仓频率     : rebalance_days={rebalance_days} (universe={universe}, 全局="
               f"{mf['select'].get('rebalance_days', 1)}, 分池覆盖 {_rebal_override})")
@@ -1562,16 +1562,17 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     holdings: dict[str, dict] = {}
     deferred_sales: dict[str, float] = {}
     pending_trade: list[str] | None = None
-    days_since_rebal = 0  # 距上次重算信号的天数，跨窗口延续（rebalance_days 控制换仓频率）
+    session_index = {day: i for i, day in enumerate(dates)}
+    last_signal_session = None
     # 簇B分层：layers.enabled=false 时此 dict 恒空，零副作用；enabled 时每层一套状态
-    # （lstate[name] = {holdings, pending_trade, days_since_rebal, directed, series_cache}）。
+    # （lstate[name] = {holdings, pending_trade, last_signal_session, directed, series_cache}）。
     # 状态跨窗口延续（同 legacy），directed/series_cache 每窗口由 Edit-3 块刷新。聚合走
     # A 分层子组合 w_s=Σ_l δ(l,s)(1/n_layers)/N_l，见测试段分层分支。
     if layers_enabled and not (reinvest_stop_loss and reinvest_take_profit):
         raise ValueError("止盈止损留现金对照仅支持单层执行")
     if layers_enabled:
         lstate: dict[str, dict] = {ln: {"holdings": {}, "pending_trade": None,
-                                        "days_since_rebal": 0,
+                                        "last_signal_session": None,
                                         "directed": [], "series_cache": None}
                                    for ln in layer_specs}
     else:
@@ -1675,6 +1676,18 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             yield date, marked
 
     for wi, (train_dates, test_dates) in enumerate(windows):
+        if wi:
+            previous_end = session_index[windows[wi - 1][1][-1]]
+            first_session = session_index[test_dates[0]]
+            if first_session != previous_end + 1:
+                # 收盘目标只适用于紧随其后的开盘。跳窗漏掉订单、或重叠窗回到较早日期时重定锚。
+                if pending_trade is not None or first_session <= previous_end:
+                    last_signal_session = None
+                pending_trade = None
+                for st in lstate.values():
+                    if st["pending_trade"] is not None or first_session <= previous_end:
+                        st["last_signal_session"] = None
+                    st["pending_trade"] = None
         # --- 训练：在训练段算各因子方向（linear）/ 训练 ML 模型（ml）---
         train_end = train_dates[-1]
         # 逐窗基准起点快照（防重复原则1：逐窗落盘）。训练段不推进 bench_nav，
@@ -1732,14 +1745,14 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             w_nav_start = nav
             deferred_sales.clear()
             pending_trade = None
-            days_since_rebal = 0
+            last_signal_session = None
             # Snapshot the same aggregate weights the active path held at the close.
             books = [holdings]
             if layers_enabled:
                 books = [st["holdings"] for st in lstate.values()]
                 for st in lstate.values():
                     st["pending_trade"] = None
-                    st["days_since_rebal"] = 0
+                    st["last_signal_session"] = None
             for book in books:
                 for symbol, position in book.items():
                     weight = 1 / len(books) / len(book) if layers_enabled else position["weight"]
@@ -1917,7 +1930,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 _need_current = True
                 for ln, st in lstate.items():
                     spec = layer_specs[ln]
-                    if st["days_since_rebal"] >= spec["rebalance_days"] or not st["holdings"]:
+                    if rebalance_due(session_index[date], st["last_signal_session"], spec["rebalance_days"]):
                         if _need_current:
                             current = {s: df[df["date"] <= date] for s, df in valid.items()
                                        if (df["date"] <= date).any()}
@@ -1926,7 +1939,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                             # 该层所有因子该窗口不显著：该层空仓（贡献0），不挂 pending
                             st["holdings"] = {}
                             st["pending_trade"] = None
-                            st["days_since_rebal"] = 0
+                            st["last_signal_session"] = None
                             continue
                         out = composite_score(current, st["directed"], combine_cfg=combine_cfg,
                                               return_factors_cs=attribution,
@@ -1936,6 +1949,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                         else:
                             score = out
                             cs_map = {}
+                        score = score.dropna()
+                        if score.empty:
+                            continue
                         new_syms = select_portfolio(score, spec["top_n"],
                                                     list(st["holdings"].keys()), spec["buffer"])
                         ifilt = mf.get("intraday_filter", {})
@@ -1969,7 +1985,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                             amp_filtered += astats["filtered"]
                             amp_backfilled += astats["backfilled"]
                         st["pending_trade"] = _pending
-                        st["days_since_rebal"] = 0
+                        st["last_signal_session"] = session_index[date]
                         if attribution and new_syms:
                             for factor, w in st["directed"]:
                                 cs = cs_map.get(factor.name, pd.Series(dtype=float))
@@ -1982,7 +1998,6 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                                      "selected": list(new_syms)})
                     else:
                         st["pending_trade"] = None
-                        st["days_since_rebal"] += 1
             window_reports.append({"window": wi, "train_end": train_end,
                                    "window_start": str(test_dates[0].date()),
                                    "window_end": str(test_dates[-1].date()),
@@ -2046,8 +2061,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             if not marked:
                 port_ret, legs = execution_returns(pre_trade_holdings, holdings, date, valid)
                 mark_day(date, wi, port_ret, day_cost, legs)
-            # (d) 收盘产生信号（rebalance_days 控制换仓频率：仅到调仓日或空仓时重算，否则保持持仓）
-            if days_since_rebal >= rebalance_days or not holdings:
+            # (d) 收盘产生信号（首次或距上次有效信号满 N 个交易日）
+            if rebalance_due(session_index[date], last_signal_session, rebalance_days):
                 current = {s: df[df["date"] <= date] for s, df in valid.items()
                            if (df["date"] <= date).any()}
                 # 漏斗第1层硬门：打分前清洗宇宙（config 门控，默认关→零回归）。
@@ -2110,6 +2125,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 else:
                     score = out
                     cs_map = {}
+                score = score.dropna()
+                if score.empty:
+                    continue  # 无评分不换仓，下一收盘重试
                 if ml_min_history_bars:
                     eligible = [s for s in score.index if len(current[s]) >= ml_min_history_bars]
                     score = score.loc[eligible]
@@ -2161,7 +2179,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                     amp_filtered += astats["filtered"]
                     amp_backfilled += astats["backfilled"]
                 pending_trade = _pending
-                days_since_rebal = 0
+                last_signal_session = session_index[date]
                 # 归因 hook A：调仓日记录各 directed 因子对"次日将持仓"股票的截面打分
                 # （new_syms 即次日开盘将建的持仓；cs 取自 composite_score 返回，与现场重算逐字相同）
                 if attribution and new_syms:
@@ -2176,7 +2194,6 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                              "selected": list(new_syms)})
             else:
                 pending_trade = None  # 非调仓日不换仓，保持现持仓
-                days_since_rebal += 1
 
         window_reports.append({"window": wi, "train_end": train_end,
                                "window_start": str(test_dates[0].date()),
