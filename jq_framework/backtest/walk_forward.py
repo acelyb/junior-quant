@@ -1443,6 +1443,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 否则回退全局 rebalance_days。默认未配=旧行为零回归。
     _rebal_override = mf["select"].get("rebalance_by_universe") or {}
     rebalance_days = rebalance_interval(mf["select"], universe)
+    # 严格调仓研究按上一次有效信号计时，默认空仓后当晚重试。
+    retry_when_empty = mf["select"].get("retry_when_empty", True)
     if verbose:
         print(f"  调仓频率     : rebalance_days={rebalance_days} (universe={universe}, 全局="
               f"{mf['select'].get('rebalance_days', 1)}, 分池覆盖 {_rebal_override})")
@@ -1942,7 +1944,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 _need_current = True
                 for ln, st in lstate.items():
                     spec = layer_specs[ln]
-                    if not st["holdings"] or rebalance_due(
+                    if (retry_when_empty and not st["holdings"]) or rebalance_due(
                             session_index[date], st["last_signal_session"], spec["rebalance_days"]):
                         if _need_current:
                             current = {s: df[df["date"] <= date] for s, df in valid.items()
@@ -1962,6 +1964,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                         else:
                             score = out
                             cs_map = {}
+                        score = score.dropna()
+                        if score.empty:
+                            continue
                         new_syms = select_portfolio(score, spec["top_n"],
                                                     list(st["holdings"].keys()), spec["buffer"])
                         ifilt = mf.get("intraday_filter", {})
@@ -2071,8 +2076,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             if not marked:
                 port_ret, legs = execution_returns(pre_trade_holdings, holdings, date, valid)
                 mark_day(date, wi, port_ret, day_cost, legs)
-            # (d) 收盘产生信号（空仓立即重算，有仓时距上次信号满 N 个交易日）
-            if not holdings or rebalance_due(session_index[date], last_signal_session, rebalance_days):
+            # (d) 收盘产生信号（按交易日计时，默认空仓立即重算）
+            if (retry_when_empty and not holdings) or rebalance_due(session_index[date], last_signal_session, rebalance_days):
                 current = {s: df[df["date"] <= date] for s, df in valid.items()
                            if (df["date"] <= date).any()}
                 # 漏斗第1层硬门：打分前清洗宇宙（config 门控，默认关→零回归）。
@@ -2135,6 +2140,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 else:
                     score = out
                     cs_map = {}
+                score = score.dropna()
+                if score.empty:
+                    continue  # 无评分不换仓，下一收盘重试
                 if ml_min_history_bars:
                     eligible = [s for s in score.index if len(current[s]) >= ml_min_history_bars]
                     score = score.loc[eligible]

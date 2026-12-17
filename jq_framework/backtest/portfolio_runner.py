@@ -144,6 +144,8 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     pending_trade: list[str] | None = None  # T日产生、T+1开盘执行的信号
     last_signal_session = None
     rebalance_days = rebalance_interval(mf["select"], universe)
+    # 严格调仓研究按上一次有效信号计时，默认空仓后当晚重试。
+    retry_when_empty = mf["select"].get("retry_when_empty", True)
     nav = 1.0
     bench_nav = 1.0
     nav_series = []
@@ -268,7 +270,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
         bench_series.append({"date": date, "nav": bench_nav})
 
         # --- (d) 当日收盘产生信号（次日开盘执行，rebalance_days 控制换仓频率）---
-        if not holdings or rebalance_due(i, last_signal_session, rebalance_days):
+        if (retry_when_empty and not holdings) or rebalance_due(i, last_signal_session, rebalance_days):
             current = {s: df[df["date"] <= date] for s, df in valid.items()
                        if (df["date"] <= date).any()}
             # 打分域口径（2026-09-24 审计#11，与 walk_forward 同修）：valid 含 benchmark
@@ -276,6 +278,9 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
             # benchmark 不相交的池（csi500/csi1000 + csi300 基准）会选出池外大盘股。
             current = {s: d for s, d in current.items() if s in set(syms)}
             score = composite_score(current, factors, combine_cfg=combine_cfg)
+            score = score.dropna()
+            if score.empty:
+                continue  # 没有名单，下一个收盘继续尝试
             new_syms = select_portfolio(score, top_n, list(holdings.keys()), buffer)
             # 执行层过滤：链式 volume_surge → open_strength（T 日收盘信号 → T+1 开盘成交）。
             # 无归因 hook，直接改 new_syms；turnovers 在过滤后算，反映过滤后实际换手。
