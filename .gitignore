@@ -18,6 +18,11 @@ data/cache_cgo/*
 data/cache_etf/*
 data/cache_min/*
 data/cache_consensus/*
+data/cache_earnings_disclosure/
+data/cache_turnover_history/
+# 只读成分快照历史（由 scripts/fetch_constituent_snapshots.py 追加生成，不入库）
+data/constituent_snapshots/*
+!data/constituent_snapshots/.gitkeep
 # P1-4 数据快照代际（硬链接整树，动辄数万文件）
 data/snapshots/
 fundflow_offline/data_fundflow/*
@@ -38,7 +43,8 @@ docs/futures/refs/*.pdf
 *.swp
 
 # ===== 本地工具配置（Claude Code 等，含个人权限设置）=====
-.claude/
+**/.claude/*
+!/.claude/skills
 
 # ===== 运行时生成的子进程脚本模板（由 ab_alpha_synth / diag_roll_window 写入）=====
 # 内容含执行机绝对路径，每次运行重写，不入库

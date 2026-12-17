@@ -1,0 +1,38 @@
+---
+name: jq-update-data
+description: 用 junior-quant 自带工具更新行情、指数成分和基本面缓存，检查覆盖率，冻结可复现的数据快照。适用于补数据、数据过期和缓存缺失。
+---
+
+# 更新与检查数据
+
+从仓库根目录运行。联网取数需要安装 `python -m pip install -e '.[data]'`。先确认用户指定的标的池、日期、复权方式及缓存位置。`QUANT_CACHE_DIR` 可以覆盖缓存位置，`QUANT_STRICT_CACHE=1` 或冻结目录会阻止预热。复现旧实验时保留指定快照。
+
+## 先检查覆盖
+
+示例使用 `configs/example.yaml` 的沪深 300 股票池。下列起点用于演示，实际应与消费行情的任务一致。
+
+```bash
+python scripts/preflight.py --config configs/example.yaml --start 2019-01-01 --adjust qfq
+```
+
+预检在本地读取缓存。按日线、成分、指数、分钟数据分别看缺失和滞后。日线文件键包含股票代码、复权方式和起点，同一股票换起点会命中另一份数据。预检把滞后超过七个自然日的股票列为警告，若要生成当日预测，还需比对实际行情末日与目标交易日。
+
+## 按缺口更新
+
+以下命令会联网并写入活动缓存。可先给日线命令加 `--limit 3` 检查数据源，再去掉限制更新全池。
+
+```bash
+python scripts/prewarm_cache.py --config configs/example.yaml --start 2019-01-01 --adjust qfq --constituents --daily --index
+python scripts/preflight.py --config configs/example.yaml --start 2019-01-01 --adjust qfq
+```
+
+按任务另选 `--fundamental`、`--industry`、`--minute` 或 `--futures`。省略数据类型会预热全部类型。`--end` 对股票日线不构成历史截断，历史分析还需在使用端限制可见日期。核对成功数、失败标的和预检退出码，失败时仅补对应数据类型。
+
+## 需要固定数据时
+
+```bash
+python scripts/snapshot.py ls
+python scripts/snapshot.py freeze --cache-dir data/cache --reason '示例回测基线'
+```
+
+冻结会创建快照。记录返回的快照 ID、缓存目录和起止日期。快照只覆盖指定目录，另行核对其它数据源的版本。
