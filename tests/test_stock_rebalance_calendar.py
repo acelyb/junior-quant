@@ -9,7 +9,8 @@ from tests.test_walk_forward_liquidation import Factor
 
 
 class RebalanceCalendarTest(unittest.TestCase):
-    def exercise(self, runner, interval, inactive=(), blocked=False, stop=False, layered=False, step=5):
+    def exercise(self, runner, interval, inactive=(), blocked=False, stop=False, layered=False, step=5,
+                 missing=(), retry_when_empty=True):
         calendar = pd.bdate_range("2026-03-02", periods=23).delete(7)
         days = calendar[2:]  # 两个训练日，随后四个五日窗口
         bars = pd.DataFrame(dict(date=calendar, open=100., close=100., volume=100.))
@@ -22,7 +23,7 @@ class RebalanceCalendarTest(unittest.TestCase):
         start = calendar[0] if runner is wf else days[0]
         cfg = {"multifactor": {
             "universe": "u", "benchmark": "u", "factors": {"slow": {"weight": 1}},
-            "select": {"top_n": 1, "rebalance_days": 42, "rebalance_by_universe": {"u": interval}},
+            "select": {"top_n": 1, "retry_when_empty": retry_when_empty, "rebalance_days": 42, "rebalance_by_universe": {"u": interval}},
             "layers": {"enabled": layered, "slow": {"rebalance_days": interval}, "base": {"top_n": 1}},
             "backtest": {"start": str(start.date()), "end": str(days[-1].date())},
             "risk": {"stop_loss": .05 if stop else None, "take_profit": None, "target_vol": .15},
@@ -32,6 +33,8 @@ class RebalanceCalendarTest(unittest.TestCase):
         def score(current, *args, **kw):
             attempts.append(days.get_loc(current["A"].date.iloc[-1]))
             values = pd.Series({"A": 1.})
+            if attempts[-1] in missing:
+                values = pd.Series(dtype=float) if attempts[-1] % 2 else pd.Series({"A": float("nan")})
             return (values, {"slow": values}) if kw.get("return_factors_cs") else values
 
         benchmark = pd.DataFrame(dict(date=calendar, nav=1.01**pd.RangeIndex(len(calendar))))
@@ -89,3 +92,18 @@ class RebalanceCalendarTest(unittest.TestCase):
             with self.subTest(runner=runner.__name__):
                 self.assertEqual(self.exercise(runner, 4, blocked=True)[0][:3], [0, 1, 5])
                 self.assertEqual(self.exercise(runner, 4, stop=True)[0][:3], [0, 2, 6])
+
+    def test_strict_clock_after_blocked_buy_or_stop(self):
+        for runner in (wf, portfolio):
+            for reason in ('blocked', 'stop'):
+                with self.subTest(runner=runner.__name__, reason=reason):
+                    signals, orders = self.exercise(runner, 4, retry_when_empty=False, **{reason: True})
+                    self.assertEqual(signals, [0, 4, 8, 12, 16])
+                    self.assertEqual(orders, [1, 5, 9, 13, 17])
+
+    def test_missing_ranking_retries_next_close_without_an_empty_order(self):
+        for runner in (wf, portfolio):
+            with self.subTest(runner=runner.__name__):
+                signals, orders = self.exercise(runner, 3, missing={3, 4})
+                self.assertEqual(signals, [0, 3, 4, 5, 8, 11, 14, 17])
+                self.assertEqual(orders, [1, 6, 9, 12, 15, 18])
