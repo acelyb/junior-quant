@@ -15,7 +15,9 @@
 """
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -23,7 +25,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 os.environ["QUANT_SNAPSHOT_BARRIER"] = "0"      # 冒烟不触发改写前快照屏障
-_TMP = tempfile.mkdtemp(prefix="qfq_reanchor_smoke_")
+# 临时目录落在仓库根下（复审 C-P2-3：原 mkdtemp 默认 /tmp，违反"修改只在本目录"
+# 约束且崩溃残留无人清理）；atexit 兜底清理，断言失败也不留垃圾。
+_TMP = tempfile.mkdtemp(prefix=".test_cache_qfq_smoke_", dir=str(ROOT))
+_SNAPS = _TMP + "_snaps"
+atexit.register(lambda: (shutil.rmtree(_TMP, ignore_errors=True),
+                         shutil.rmtree(_SNAPS, ignore_errors=True)))
+os.environ["QUANT_SNAPSHOTS_ROOT"] = _SNAPS    # 显式 freeze 也不污染 data/snapshots
 os.environ["QUANT_CACHE_DIR"] = _TMP             # 隔离缓存目录，不碰 data/cache
 sys.path.insert(0, str(ROOT))
 
@@ -40,10 +48,13 @@ PATH = Path(_TMP) / f"{KEY}.parquet"
 def mk(sl: slice, mult: float = 1.0) -> pd.DataFrame:
     """按 DATES 全局位置构帧——同一日期在任何帧里 close 相同（mult 控制整体锚定）。"""
     n = sl.stop - sl.start
+    # Phase 8 真实化：真实 A 股价格只有 2 位小数，复权换算必有 ~1e-4 舍入抖动；
+    # 精确乘法夹具会让"容差过紧"类 bug（P0-2）永远测不出来。
     return pd.DataFrame({
         "date": DATES[sl],
-        "open": [10.0 * mult] * n, "high": [10.0 * mult] * n, "low": [10.0 * mult] * n,
-        "close": [10.0 * mult * (1 + 0.01 * (sl.start + i)) for i in range(n)],
+        "open": [round(10.0 * mult, 2)] * n, "high": [round(10.0 * mult, 2)] * n,
+        "low": [round(10.0 * mult, 2)] * n,
+        "close": [round(10.0 * mult * (1 + 0.01 * (sl.start + i)), 2) for i in range(n)],
         "volume": [1_000_000.0] * n,
     })
 
@@ -57,11 +68,14 @@ def seed_cache(sl: slice, days_ago: float = 2.0, mult: float = 1.0) -> None:
 
 calls: list[str] = []
 inc_resp: list[pd.DataFrame] = [mk(slice(3, 15))]
+full_resp: list = [None]  # 非 None 时覆盖全量响应（测"全量返回修订数据"分支）
 
 
 def mock_fetch(symbol, start, end, adjust):
     calls.append(start)
-    return mk(slice(0, 15)) if start == START else inc_resp[0]
+    if start == START:
+        return full_resp[0] if full_resp[0] is not None else mk(slice(0, 15))
+    return inc_resp[0]
 
 
 fetcher._fetch_stock_daily_raw = mock_fetch
@@ -71,6 +85,7 @@ def reset(mark_anchor: float | None = None) -> None:
     """重置：清调用记录；mark_anchor=None 删标记，否则写入指定时刻。"""
     calls.clear()
     inc_resp[0] = mk(slice(3, 15))
+    full_resp[0] = None
     mp = Path(_TMP) / fetcher._REANCHOR_FILE
     if mark_anchor is None:
         mp.unlink(missing_ok=True)
@@ -114,15 +129,31 @@ assert len(df) == 15, "增量合并应补齐到 15 行"
 assert fetcher._load_anchor_times(_TMP)[KEY] == ts_before, "增量合并不得重置重锚时钟"
 print("  [smoke] 正常增量合并 OK（标记时钟不动）")
 
-# ---- 4. 重叠漂移 → 全量重锚 ----
+# ---- 4. 重叠整体比例漂移 → 桥接后追加，不覆盖旧行 ----
 reset()
 fetcher._record_anchor(_TMP, KEY)
 seed_cache(slice(0, 10))
 inc_resp[0] = mk(slice(3, 15), mult=1.02)    # 重叠日 close 差 2% > 1e-6
 df = fetcher.get_stock_daily(SYM, start=START)
-assert START in calls, "重叠漂移必须落全量"
+assert START not in calls and calls, "稳定整体比例应桥接，不应盲目全量重拉"
 assert len(df) == 15
-print("  [smoke] 重叠漂移守卫 OK（既有行为保持）")
+assert abs(float(df["close"].iloc[-1]) - 11.63) < 0.011, "新段应保持最新数据源坐标（舍入容差）"
+assert abs(float(df["close"].iloc[0]) - 10.2) < 0.011, "旧历史应转换到最新坐标（舍入容差）"
+print("  [smoke] 重叠稳定比例桥接 OK（采用最新坐标，旧行不丢失）")
+
+# ---- 4b. 重叠比例不稳定 → 拒绝桥接并全量重锚 ----
+reset()
+fetcher._record_anchor(_TMP, KEY)
+seed_cache(slice(0, 10))
+bad = mk(slice(3, 15), mult=1.02)
+# 扰动后回到 2 位小数（复审 C-P2-3：真实源端价格不会出现 10.8171 这种值，
+# 超精度夹具会把"容差 vs 舍入"类 bug 测失真）
+bad.loc[bad.index[2], "close"] = round(float(bad.loc[bad.index[2], "close"]) * 1.01, 2)
+inc_resp[0] = bad
+df = fetcher.get_stock_daily(SYM, start=START)
+assert START in calls, "比例不稳定必须落全量"
+assert len(df) == 15
+print("  [smoke] 重叠不稳定比例拒绝桥接 OK")
 
 # ---- 5. 重锚超期 → 直接全量，不尝试增量 ----
 reset(mark_anchor=8 * 86400)                 # 标记 8 天前（内容仍新）
@@ -131,5 +162,25 @@ df = fetcher.get_stock_daily(SYM, start=START)
 assert calls == [START], f"超期应直接全量（实际调用 {calls}）"
 assert fetcher._anchor_fresh(_TMP, KEY, {}), "全量后标记应刷新"
 print("  [smoke] 重锚周期强制 OK（超期直落全量）")
+
+# ---- 6. 全量返回单 bar 修订 → 默认 raise 含对账命令；opt-in 接受 + 日志 ----
+reset(mark_anchor=8 * 86400)                 # 超期 → 直落全量
+seed_cache(slice(0, 15))
+rev = mk(slice(0, 15))
+rev.loc[rev.index[5], "close"] += 0.5        # 源修订单根历史 bar
+full_resp[0] = rev
+try:
+    fetcher.get_stock_daily(SYM, start=START)
+    raise AssertionError("单 bar 修订默认应拒绝")
+except fetcher.DataFetchError as e:
+    assert "cache_reconcile.py" in str(e), f"报错须含对账命令: {e}"
+os.environ["QUANT_ACCEPT_REVISIONS"] = "1"
+try:
+    df = fetcher.get_stock_daily(SYM, start=START)
+finally:
+    os.environ.pop("QUANT_ACCEPT_REVISIONS")
+assert len(df) == 15
+assert (Path(_TMP) / fetcher._REVISION_FILE).exists(), "接受修订须写日志"
+print("  [smoke] 全量修订默认拒绝+对账指引 / opt-in 接受+日志 OK")
 
 print("\n== qfq 接缝加固冒烟 全部通过 ==")

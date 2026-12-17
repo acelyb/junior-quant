@@ -28,6 +28,14 @@ import pandas as pd
 
 # 复用 fetcher 的缓存/读写/增量基础设施（私有点仅限此类内部，不动其数据接口语义）
 from jq_framework.data.fetchers.fetcher import (
+    _append_daily_increment,
+    _merge_full_refresh,
+    _accept_source_revisions,
+    _revisions_allowed,
+    _record_revisions,
+    _classify_fetch_error,
+    _write_failure_manifest,
+    _check_batch_coverage,
     DataFetchError,
     _atomic_write_parquet,
     _cache_path,
@@ -36,6 +44,7 @@ from jq_framework.data.fetchers.fetcher import (
     _need_refresh,
     _normalize_futures,
 )
+from jq_framework.data.fetchers import snapshot as _snapshot
 # 共享限流/重试原语：M4 carry 批量回填（2018 起 ≈ 3.4 万次逐日调用）靠它防东财限流
 from jq_framework.data.fetchers._ratelimit import Throttle, retry_backoff
 
@@ -95,22 +104,25 @@ def get_futures_contract_daily(symbol: str, start: str | None = None,
     返回: DataFrame[date, open, high, low, close, volume, hold, settle]
     """
     cfg, path = _contract_cache("futures", symbol)
+    read_only = read_only or cfg.get("strict_cache", False)
     max_days = cfg.get("max_cache_days", 1)
     full_refresh_days = cfg.get("full_refresh_days", 30)
 
-    # read_only：cache-only，未命中回退拉取（唯一写者，原子写防并发）
+    # read_only：严格 cache-only；未命中不联网、不写盘。
     if read_only:
         if path.exists():
             return pd.read_parquet(path)
-        df = _fetch_contract_daily_raw(symbol, start, end)
-        _atomic_write_parquet(path, df)
-        return df
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --futures 预热后重跑）")
 
     # 1) 快路径
     if not _need_refresh(path, max_days):
         return pd.read_parquet(path)
 
-    # 2) 增量路径：有缓存且未超 full_refresh_days → 只补 last_date+1→end
+    # 2) 增量路径：有缓存且未超 full_refresh_days → 只补 last_date→end
+    #    （新浪源无区间参数，inc 从 last_date 起 → 重叠至多最后 1 bar）
+    key = f"futures_{symbol}"
+    cache_dir = cfg.get("cache_dir", "data/cache")
     if path.exists() and not _need_full_refresh(path, full_refresh_days):
         try:
             cached = pd.read_parquet(path)
@@ -120,19 +132,61 @@ def get_futures_contract_daily(symbol: str, start: str | None = None,
                     return cached
                 inc = _fetch_contract_daily_raw(symbol, last_date, end)
                 if inc is not None and not inc.empty:
-                    merged = pd.concat([cached, inc], ignore_index=True)
-                    merged = merged.drop_duplicates(subset=["date"], keep="last")
-                    merged = merged.sort_values("date").reset_index(drop=True)
+                    merged, reason = _append_daily_increment(cached, inc)
+                    _rev = None
+                    if merged is None:
+                        # 仅最后 1 bar 变化 = 结算价 provisional→final / 成交量重述，
+                        # 期货常规源纠错（T3，默认 opt-in：accept_source_revisions_futures）。
+                        common = set(pd.to_datetime(cached["date"])) & set(pd.to_datetime(inc["date"]))
+                        last_ts = pd.Timestamp(cached["date"].iloc[-1])
+                        if common == {last_ts} and _revisions_allowed(cfg, futures=True):
+                            merged, _rev = _accept_source_revisions(
+                                cached, inc, key, cache_dir)
+                    if merged is None:
+                        # 护栏留在写路径；读路径降级返回缓存，不中断回测（P0-4）
+                        print(f"[WARN] 期货增量校验失败，降级返回缓存: {path.name} ({reason})；"
+                              f"受控处理: python scripts/cache_reconcile.py --key {key}",
+                              flush=True)
+                        path.touch()
+                        return cached
                     _atomic_write_parquet(path, merged)
+                    if _rev:
+                        _record_revisions(cache_dir, key, _rev)
                     return merged
                 path.touch()
                 return cached
-        except Exception:
-            pass
+        except Exception as e:
+            # 网络/源故障（含"返回空"：到期合约源可能已不提供）：降级返回缓存。
+            # 原 except DataFetchError: raise 连空窗兜底都拦掉了。
+            print(f"[WARN] 期货增量拉取失败，降级返回缓存: {path.name}: {str(e)[:80]}",
+                  flush=True)
+            path.touch()
+            return cached
 
-    # 3) 全量路径
-    df = _fetch_contract_daily_raw(symbol, start, end)
+    # 3) 全量路径：合并而非覆盖（到期合约历史是孤本；空全量绝不覆盖非空缓存）
+    try:
+        df = _fetch_contract_daily_raw(symbol, start, end)
+    except Exception as e:
+        if path.exists():
+            print(f"[WARN] 期货全量拉取失败，降级返回缓存: {path.name}: {str(e)[:80]}", flush=True)
+            return pd.read_parquet(path)
+        raise
+    meta = None
+    if path.exists():
+        cached = pd.read_parquet(path)
+        merged, meta = _merge_full_refresh(
+            cached, df, "", key, cache_dir,
+            allow_revisions=_revisions_allowed(cfg, futures=True))
+        if merged is None:
+            print(f"[WARN] 期货全量无法安全接入缓存，降级返回缓存: {path.name} ({meta})；"
+                  f"受控处理: python scripts/cache_reconcile.py --key {key}", flush=True)
+            return cached
+        df = merged
     _atomic_write_parquet(path, df)
+    if isinstance(meta, dict) and meta.get("revisions"):
+        _record_revisions(cache_dir, key, meta["revisions"])
+        print(f"[WARN] {key} 期货全量接入接受了 {len(meta['revisions'])} 天源修订"
+              f"（快照可回滚，日志 .revisions.json）", flush=True)
     return df
 
 
@@ -303,13 +357,19 @@ def build_contract_series(variety: str, read_only: bool = False,
     codes = _month_contract_codes(variety, years_back=years_back,
                                   month_pattern=month_pattern)
     frames: list[pd.DataFrame] = []
+    failed: list[tuple[str, str]] = []
     for code in codes:
         try:
             df = get_futures_contract_daily(code, read_only=read_only)
             if df is not None and not df.empty and "hold" in df.columns:
                 frames.append(df.assign(contract=code))
-        except Exception:
-            continue  # 单个合约缺失/源缺口跳过
+        except Exception as e:
+            failed.append((code, str(e)[:60]))  # 单个合约缺失/源缺口跳过，留痕不静默
+    if failed:
+        print(f"[build_contract_series] ⚠️ {variety} {len(failed)}/{len(codes)} 个候选合约"
+              f"拉取失败（选主力池可能不完整）: "
+              + ", ".join(f"{c}({m})" for c, m in failed[:5])
+              + ("..." if len(failed) > 5 else ""), flush=True)
     if not frames:
         # 第二步口径 fail-loud：无合约可拼 → 回退 X0 原始主连。静默兜底会让"built
         # 口径"在该品种悄悄退回含换月跳空的脏口径（强化计划第二步要防的静默降级），
@@ -464,6 +524,7 @@ def get_roll_yield_series(var: str, start_day: str | None = None,
     导致 2018-2023 前段 carry_map 空、tsmom_carry 退化为纯 TSMOM；现改读样本起点，缺省回退 3 年）。
     """
     cfg, path = _contract_cache("carry", var)
+    read_only = read_only or cfg.get("strict_cache", False)
 
     # M4 源缺口短路：无 carry 源的品种（NO_CARRY_SOURCE）直接返回空，不逐日重拉。
     # 缺失缓存/缓存过期都会被 _need_refresh 判 True 触发 2018 起全量重拉——对无源品种
@@ -481,9 +542,8 @@ def get_roll_yield_series(var: str, start_day: str | None = None,
     if read_only:
         if path.exists():
             return pd.read_parquet(path)
-        fallback = _fetch_roll_yield_series(var, start_day, end_day)
-        _atomic_write_parquet(path, fallback)
-        return fallback
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --futures 预热后重跑）")
 
     # 快路径
     if not _need_refresh(path, max_days):
@@ -491,6 +551,12 @@ def get_roll_yield_series(var: str, start_day: str | None = None,
 
     # 全量路径（carry 是逐日调用，量小，直接全量重拉时间序列最稳，不做增量）
     df = _fetch_roll_yield_series(var, start_day, end_day)
+    if path.exists():
+        cached = pd.read_parquet(path)
+        if not cached.empty:
+            df, reason = _merge_full_refresh(cached, df, "", f"carry_{var}", path.parent)
+            if df is None:
+                raise DataFetchError(f"展期收益率刷新失败，已保留既有历史 {path.name}: {reason}")
     _atomic_write_parquet(path, df)
     return df
 
@@ -564,8 +630,12 @@ def get_roll_yield_bar(var: str, date: str | None = None,
     """
     # 东财源不稳定：封装为 series 再取单日，缓存单日结果
     cfg, path = _contract_cache("rybar", f"{var}_{date or ''}")
+    read_only = read_only or cfg.get("strict_cache", False)
     if read_only and path.exists():
         return pd.read_parquet(path)
+    if read_only:
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --futures 预热后重跑）")
     try:
         import akshare as ak
         row = ak.get_roll_yield(date=date or datetime.now().strftime("%Y%m%d"), var=var)
@@ -586,12 +656,16 @@ def get_futures_rules(date: str | None = None, read_only: bool = False) -> dict[
     缓存 1 天（交易所保证金/乘数很少变，按日刷新足够）。
     """
     cfg, path = _contract_cache("futures_rules", date or "latest")
+    read_only = read_only or cfg.get("strict_cache", False)
     max_days = cfg.get("max_cache_days", 1)
     if path.exists() and (read_only or not _need_refresh(path, max_days)):
         _df = pd.read_parquet(path)
         return {row["variety"]: {"margin_ratio": row["margin_ratio"],
                                  "multiplier": row["multiplier"]}
                 for row in _df.to_dict(orient="records")}
+    if read_only:
+        raise _snapshot.StrictCacheMiss(
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --futures 预热后重跑）")
 
     try:
         import akshare as ak
@@ -643,23 +717,34 @@ def get_batch_futures_daily(symbols: list[str], progress: bool = True,
     out = {}
     n = len(symbols)
     done = 0
+    failures: list[tuple[str, str, str]] = []
 
-    def _one(sym: str) -> tuple[str, pd.DataFrame]:
+    def _one(sym: str) -> tuple[str, pd.DataFrame, Exception | None]:
         try:
-            return sym, get_futures_daily(sym, read_only=read_only)
+            return sym, get_futures_daily(sym, read_only=read_only), None
         except Exception as e:
             if progress:
                 print(f"  {sym} 失败: {str(e)[:60]}")
-            return sym, pd.DataFrame()
+            return sym, pd.DataFrame(), e
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futures = {ex.submit(_one, sym): sym for sym in symbols}
         for fut in as_completed(futures):
-            sym, df = fut.result()
+            sym, df, err = fut.result()
             out[sym] = df
+            if err is not None:
+                failures.append((sym, str(err)[:200], _classify_fetch_error(err)))
             done += 1
             if progress and (done % 10 == 0 or done == n):
                 print(f"  [{done}/{n}] 已处理...")
+    # 覆盖率红线与日线/分钟同等待遇（复审 A-P2-7）：静默缩池比崩溃更糟。
+    if failures:
+        mf = _write_failure_manifest("futures", failures)
+        if progress:
+            print(f"[WARN] {len(failures)}/{n} 品种拉取失败（已从池中剔除）→ 明细 {mf or '落盘失败'}",
+                  flush=True)
+    _check_batch_coverage("期货", out, failures, cfg,
+                          "python scripts/prewarm_cache.py --futures", progress=progress)
     # 键序确定性（2026-10-13，已知口径偏差 §10）：返回按输入 symbols 序重排
     # （与 fetcher.get_batch_daily 同修，切断完成序随机键序）。
     return {sym: out[sym] for sym in symbols}
