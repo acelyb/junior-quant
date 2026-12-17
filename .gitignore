@@ -18,6 +18,8 @@ data/cache_cgo/*
 data/cache_etf/*
 data/cache_min/*
 data/cache_consensus/*
+data/cache_earnings_disclosure/
+data/cache_turnover_history/
 # 只读成分快照历史（由 scripts/fetch_constituent_snapshots.py 追加生成，不入库）
 data/constituent_snapshots/*
 !data/constituent_snapshots/.gitkeep
