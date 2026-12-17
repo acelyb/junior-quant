@@ -15,6 +15,45 @@ class Factor:
 
 
 class CashWindowTest(unittest.TestCase):
+    def test_retimed_close_preserves_previous_windows_pending_open(self):
+        dates = pd.bdate_range("2022-01-03", periods=12)
+        prices = {s: pd.DataFrame({"date": dates, "open": 100., "close": 100.}) for s in ("A", "B", "C")}
+        prices["B"].loc[7, "close"] = 105.
+        for layered in (False, True):
+            for counter, next_signal in ((None, 10), (0, 11), (4, 7)):
+                with self.subTest(layered=layered, counter=counter), ExitStack() as mocks:
+                    factor = Factor("slow")
+                    cfg = {"multifactor": {
+                        "universe": "u", "benchmark": "u",
+                        "backtest": {"start": str(dates[0].date()), "end": str(dates[-1].date()),
+                                     "cost": {"commission": 0, "stamp_duty": 0, "slippage": 0}},
+                        "select": {"top_n": 1, "rebalance_days": 4}, "factors": {"slow": {"weight": 1}},
+                        "layers": {"enabled": layered, "slow": {}, "base": {"top_n": 1, "rebalance_days": 4}},
+                        "risk": {"stop_loss": None, "take_profit": None, "target_vol": None},
+                    }}
+                    signals = []
+
+                    def score(current, directed, **kwargs):
+                        d = current["A"].date.iloc[-1]
+                        signals.append(d)
+                        sym = "A" if d < dates[6] else "B" if d == dates[6] else "C"
+                        return pd.Series([1.], index=[sym]), {}
+
+                    for name, value in {
+                        "get_index_constituents": list(prices), "get_batch_daily": prices,
+                        "describe_index_constituents": {}, "_build_series_caches": {},
+                        "get_index_daily": pd.DataFrame({"date": dates, "nav": 1.}),
+                        "load_factor": factor, "_train_factor_directions": [(factor, 1., 1, 0.1, 1., 0.1)],
+                    }.items():
+                        mocks.enter_context(patch.object(wf, name, return_value=value))
+                    mocks.enter_context(patch.object(wf, "composite_score", side_effect=score))
+                    result = wf.run_walk_forward(cfg, train_days=2, test_days=5, step_days=5, verbose=False,
+                                                 attribution=True, rebalance_counter_at_refit=counter)
+                    self.assertEqual(signals[:3], [dates[2], dates[6], dates[next_signal]])
+                    legs = result["attribution_log"]["daily_returns"]
+                    intraday = [leg for leg in legs if leg["date"] == dates[7] and leg["phase"] == "intraday"]
+                    self.assertEqual([leg["symbol"] for leg in intraday], ["B"])
+
     def test_locked_sale_across_windows_and_fresh_entry(self):
         for layered in (False, True):
             with self.subTest(layered=layered):

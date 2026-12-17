@@ -44,9 +44,10 @@ from jq_framework.risk.manager import RiskManager
 from jq_framework.risk.timing import MarketTimer
 from jq_framework.risk.cppi import CPPITimer
 from jq_framework.risk.vol_target import VolTargetTimer
-from jq_framework.backtest.rebalance import rebalance_due, rebalance_interval
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
+from jq_framework.backtest.rebalance import rebalance_due, rebalance_interval
+from jq_framework.backtest.performance import closing_nav_stats, print_performance
 from jq_framework.backtest.execution import execute_stock_open, execution_returns, vol_relative_weights
 
 # 训练段 IC 计算的并行化：各因子 IC 互相独立，多进程并行（线程因 GIL 在纯 Python
@@ -1042,7 +1043,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                      valid_min: dict[str, pd.DataFrame] | None = None,
                      persist_nav: str | os.PathLike | None = None,
                      model_callback=None, *, reinvest_stop_loss: bool = True,
-                     reinvest_take_profit: bool = True, ml_min_history_bars: int = 0) -> dict:
+                     reinvest_take_profit: bool = True, ml_min_history_bars: int = 0,
+                     rebalance_counter_at_refit: int | None = None) -> dict:
     """
     运行滚动样本外回测。
 
@@ -1068,6 +1070,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     reinvest_stop_loss: 单层开盘成交研究参数。False 时非调仓日的止损净款留至下次调仓。
     reinvest_take_profit: 同一执行路径对止盈净款的独立开关。
     ml_min_history_bars: ML 研究参数。在信号日收盘打分后，按当时可见日线根数过滤选股候选。
+    rebalance_counter_at_refit: 研究对照。在第二个及以后的测试窗口起点设置已过的调仓日数。
+        默认跨窗累计。设为 0 重新计时，设为调仓间隔则首个测试日收盘到期。
     model_callback: 可选审计回调，ML 窗口训练后以 window/model/feature_names/train_end
         关键字调用。调用方可逐窗落盘，不在结果中累积模型；缺省 None 无额外开销。
     valid_min: 分钟级数据 {symbol: df}，供执行层 open_strength 过滤用。
@@ -1082,6 +1086,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 提前解析 weighting（原在 line ~386 解析；提前到此处供 ML 宽训练池分支判断），
     # line ~386 处删除重复赋值，保持单一来源。
     weighting = wf_cfg.get("weighting", "static")
+    if rebalance_counter_at_refit is not None and (
+            type(rebalance_counter_at_refit) is not int or rebalance_counter_at_refit < 0):
+        raise ValueError("rebalance_counter_at_refit must be a nonnegative integer or None")
     if ml_min_history_bars < 0 or (ml_min_history_bars and weighting != "ml"):
         raise ValueError("ml_min_history_bars requires a nonnegative minimum and ML weighting")
 
@@ -1436,6 +1443,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 否则回退全局 rebalance_days。默认未配=旧行为零回归。
     _rebal_override = mf["select"].get("rebalance_by_universe") or {}
     rebalance_days = rebalance_interval(mf["select"], universe)
+    # 严格调仓研究按上一次有效信号计时，默认空仓后当晚重试。
+    retry_when_empty = mf["select"].get("retry_when_empty", True)
     if verbose:
         print(f"  调仓频率     : rebalance_days={rebalance_days} (universe={universe}, 全局="
               f"{mf['select'].get('rebalance_days', 1)}, 分池覆盖 {_rebal_override})")
@@ -1676,18 +1685,23 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             yield date, marked
 
     for wi, (train_dates, test_dates) in enumerate(windows):
-        if wi:
-            previous_end = session_index[windows[wi - 1][1][-1]]
-            first_session = session_index[test_dates[0]]
-            if first_session != previous_end + 1:
-                # 收盘目标只适用于紧随其后的开盘。跳窗漏掉订单、或重叠窗回到较早日期时重定锚。
-                if pending_trade is not None or first_session <= previous_end:
+        if wi > 0:
+            first = session_index[test_dates[0]]
+            previous = session_index[windows[wi - 1][1][-1]]
+            if first != previous + 1:
+                # 次开订单不能跨跳窗执行；回到更早的窗口也不能沿用未来的信号日。
+                if pending_trade is not None or first <= previous:
                     last_signal_session = None
                 pending_trade = None
                 for st in lstate.values():
-                    if st["pending_trade"] is not None or first_session <= previous_end:
+                    if st["pending_trade"] is not None or first <= previous:
                         st["last_signal_session"] = None
                     st["pending_trade"] = None
+            if rebalance_counter_at_refit is not None:
+                # 只改变收盘计时，不撤销连续窗口间已经排队的次开订单。
+                last_signal_session = first - rebalance_counter_at_refit
+                for st in lstate.values():
+                    st["last_signal_session"] = last_signal_session
         # --- 训练：在训练段算各因子方向（linear）/ 训练 ML 模型（ml）---
         train_end = train_dates[-1]
         # 逐窗基准起点快照（防重复原则1：逐窗落盘）。训练段不推进 bench_nav，
@@ -1930,7 +1944,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 _need_current = True
                 for ln, st in lstate.items():
                     spec = layer_specs[ln]
-                    if rebalance_due(session_index[date], st["last_signal_session"], spec["rebalance_days"]):
+                    if (retry_when_empty and not st["holdings"]) or rebalance_due(
+                            session_index[date], st["last_signal_session"], spec["rebalance_days"]):
                         if _need_current:
                             current = {s: df[df["date"] <= date] for s, df in valid.items()
                                        if (df["date"] <= date).any()}
@@ -2061,8 +2076,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             if not marked:
                 port_ret, legs = execution_returns(pre_trade_holdings, holdings, date, valid)
                 mark_day(date, wi, port_ret, day_cost, legs)
-            # (d) 收盘产生信号（首次或距上次有效信号满 N 个交易日）
-            if rebalance_due(session_index[date], last_signal_session, rebalance_days):
+            # (d) 收盘产生信号（按交易日计时，默认空仓立即重算）
+            if (retry_when_empty and not holdings) or rebalance_due(session_index[date], last_signal_session, rebalance_days):
                 current = {s: df[df["date"] <= date] for s, df in valid.items()
                            if (df["date"] <= date).any()}
                 # 漏斗第1层硬门：打分前清洗宇宙（config 门控，默认关→零回归）。
@@ -2268,36 +2283,13 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
 
 
 def _stats(nav_series, bench_series, verbose):
-    nav_df = pd.DataFrame(nav_series).set_index("date")
-    bench_df = pd.DataFrame(bench_series).set_index("date")
-    if nav_df.empty:
-        return {"total_return": 0, "ann_return": 0, "max_drawdown": 0, "sharpe": 0,
-                "excess_annual": 0, "n_days": 0}
-    daily_ret = nav_df["nav"].pct_change().dropna()
-    bench_ret = bench_df["nav"].pct_change().dropna()
-    n_years = len(nav_df) / 252
-    total_ret = nav_df["nav"].iloc[-1] / nav_df["nav"].iloc[0] - 1
-    ann_ret = (1 + total_ret) ** (1 / n_years) - 1 if n_years > 0 else 0
-    bench_total = bench_df["nav"].iloc[-1] / bench_df["nav"].iloc[0] - 1
-    bench_ann = (1 + bench_total) ** (1 / n_years) - 1 if n_years > 0 else 0
-    peak = nav_df["nav"].cummax()
-    max_dd = (nav_df["nav"] / peak - 1).min()
-    sharpe = (daily_ret.mean() * 252 - 0.02) / (daily_ret.std() * np.sqrt(252)) if daily_ret.std() > 0 else 0
-    bench_sharpe = (bench_ret.mean() * 252 - 0.02) / (bench_ret.std() * np.sqrt(252)) if bench_ret.std() > 0 else 0
-    result = {"total_return": total_ret, "ann_return": ann_ret,
-              "bench_total": bench_total, "bench_ann": bench_ann,
-              "excess_annual": ann_ret - bench_ann, "max_drawdown": max_dd,
-              "sharpe": sharpe, "bench_sharpe": bench_sharpe, "n_days": len(nav_df)}
+    result = closing_nav_stats(nav_series, bench_series)
     if verbose:
         print("\n" + "=" * 50)
         print("  滚动样本外回测（walk-forward）绩效")
         print("=" * 50)
         print(f"  样本外天数   : {result['n_days']}")
-        print(f"  累计收益     : 组合 {total_ret:+.2%}  | 基准 {bench_total:+.2%}")
-        print(f"  年化收益     : 组合 {ann_ret:+.2%}  | 基准 {bench_ann:+.2%}")
-        print(f"  超额年化     : {ann_ret - bench_ann:+.2%}")
-        print(f"  最大回撤     : {max_dd:.2%}")
-        print(f"  夏普比率     : 组合 {sharpe:.2f}  | 基准 {bench_sharpe:.2f}")
+        print_performance(result)
     return result
 
 

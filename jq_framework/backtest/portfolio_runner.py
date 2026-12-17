@@ -23,9 +23,10 @@ from jq_framework.data.fetchers.fetcher import (get_index_constituents, get_batc
 from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
 from jq_framework.factors.composite import load_factor, composite_score, select_portfolio, compute_turnover
 from jq_framework.risk.timing import MarketTimer
-from jq_framework.backtest.rebalance import rebalance_due, rebalance_interval
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
+from jq_framework.backtest.rebalance import rebalance_due, rebalance_interval
+from jq_framework.backtest.performance import closing_nav_stats, print_performance
 from jq_framework.backtest.execution import execution_returns, vol_relative_weights
 
 
@@ -143,6 +144,8 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     pending_trade: list[str] | None = None  # T日产生、T+1开盘执行的信号
     last_signal_session = None
     rebalance_days = rebalance_interval(mf["select"], universe)
+    # 严格调仓研究按上一次有效信号计时，默认空仓后当晚重试。
+    retry_when_empty = mf["select"].get("retry_when_empty", True)
     nav = 1.0
     bench_nav = 1.0
     nav_series = []
@@ -267,7 +270,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
         bench_series.append({"date": date, "nav": bench_nav})
 
         # --- (d) 当日收盘产生信号（次日开盘执行，rebalance_days 控制换仓频率）---
-        if rebalance_due(i, last_signal_session, rebalance_days):
+        if (retry_when_empty and not holdings) or rebalance_due(i, last_signal_session, rebalance_days):
             current = {s: df[df["date"] <= date] for s, df in valid.items()
                        if (df["date"] <= date).any()}
             # 打分域口径（2026-09-24 审计#11，与 walk_forward 同修）：valid 含 benchmark
@@ -347,52 +350,16 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
 
 
 def _stats(nav_series, bench_series, turnovers, verbose):
-    nav_df = pd.DataFrame(nav_series).set_index("date")
-    bench_df = pd.DataFrame(bench_series).set_index("date")
-
-    daily_ret = nav_df["nav"].pct_change().dropna()
-    bench_ret = bench_df["nav"].pct_change().dropna()
-
-    n_years = len(nav_df) / 252
-    total_ret = nav_df["nav"].iloc[-1] / nav_df["nav"].iloc[0] - 1
-    ann_ret = (1 + total_ret) ** (1 / n_years) - 1 if n_years > 0 else 0
-    bench_total = bench_df["nav"].iloc[-1] / bench_df["nav"].iloc[0] - 1
-    bench_ann = (1 + bench_total) ** (1 / n_years) - 1 if n_years > 0 else 0
-
-    # 最大回撤
-    peak = nav_df["nav"].cummax()
-    dd = (nav_df["nav"] / peak - 1)
-    max_dd = dd.min()
-
-    # 夏普（无风险2%）
-    sharpe = (daily_ret.mean() * 252 - 0.02) / (daily_ret.std() * np.sqrt(252)) if daily_ret.std() > 0 else 0
-    bench_sharpe = (bench_ret.mean() * 252 - 0.02) / (bench_ret.std() * np.sqrt(252)) if bench_ret.std() > 0 else 0
-
-    # 超额
-    excess = ann_ret - bench_ann
-    avg_turnover = np.mean(turnovers) if turnovers else 0
-
-    result = {
-        "total_return": total_ret, "ann_return": ann_ret,
-        "bench_total": bench_total, "bench_ann": bench_ann,
-        "excess_annual": excess, "max_drawdown": max_dd,
-        "sharpe": sharpe, "bench_sharpe": bench_sharpe,
-        "avg_turnover": avg_turnover, "n_days": len(nav_df),
-    }
-
+    result = closing_nav_stats(nav_series, bench_series)
+    result["avg_turnover"] = np.mean(turnovers) if turnovers else 0.0
     if verbose:
         print("\n" + "=" * 50)
         print("  多因子组合回测绩效")
         print("=" * 50)
         print(f"  回测天数     : {result['n_days']}")
-        print(f"  累计收益     : 组合 {total_ret:+.2%}  | 基准 {bench_total:+.2%}")
-        print(f"  年化收益     : 组合 {ann_ret:+.2%}  | 基准 {bench_ann:+.2%}")
-        print(f"  超额年化     : {excess:+.2%}")
-        print(f"  最大回撤     : {max_dd:.2%}")
-        print(f"  夏普比率     : 组合 {sharpe:.2f}  | 基准 {bench_sharpe:.2f}")
-        print(f"  平均换手率   : {avg_turnover:.2%} (单边/日)")
+        print_performance(result)
+        print(f"  平均换手率   : {result['avg_turnover']:.2%} (单边/日)")
         print("=" * 50)
-
     return result
 
 
