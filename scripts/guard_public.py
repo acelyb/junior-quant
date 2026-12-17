@@ -31,7 +31,8 @@ BLOCKED_PATHS = [
     (r"^scripts/diag_.*\.py$", "诊断脚本属于私有库"),
     (r"^scripts/measure_.*\.py$", "度量实验属于私有库"),
     (r"^jq_framework/factors/(?!base\.py|composite|composite_ml|ic|ic_report|corr|"
-     r"feature_engineering|universe_expansion|dynamic_pool|__init__|examples/)",
+     r"ml_diagnostics\.py$|feature_engineering|universe_expansion|dynamic_pool|"
+     r"__init__|examples/)",
      "因子实现属于私有库"),
     (r"^jq_framework/strategies/(?!base|adapter|examples|__init__)", "策略实现属于私有库"),
 ]
