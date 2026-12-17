@@ -235,8 +235,19 @@ def evaluate_oos_ic(models_dir: str, horizon: int, valid: dict, all_dates: list,
         # 因子装配契约：旧 artifact 只能用与其训练时一致的因子集评估
         status, ics, nsyms = "ok", [], 0
         if cfg is not None:
-            from jq_framework.signals.ml_model_store import _canonical, _factor_spec_list
+            from jq_framework.signals.ml_model_store import (
+                _canonical, _factor_spec_list, resolve_serving_universe)
             if _canonical(_factor_spec_list(cfg)) != _canonical(a_meta.get("factor_specs", [])):
+                status = "contract_mismatch"
+            # 复审 B-P2-6：specs 门只比特征**身份**；换池/中性化开关改的是特征
+            # **值**——用当前装配评旧 artifact 的 IC 会量到偏斜语义（与加载门
+            # 1b/1c 同口径）。universe 未记录（旧训练器）按同池放行。
+            meta_u = a_meta.get("universe")
+            if (status == "ok" and meta_u is not None
+                    and str(meta_u) != str(resolve_serving_universe(cfg))):
+                status = "contract_mismatch"
+            cur_neutral = bool(cfg.get("multifactor", {}).get("industry_neutral", False))
+            if status == "ok" and bool(a_meta.get("industry_neutral")) != cur_neutral:
                 status = "contract_mismatch"
         if status == "ok":
             model, _ = _load_artifact(a_dir)
