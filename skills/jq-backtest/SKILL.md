@@ -1,0 +1,48 @@
+---
+name: jq-backtest
+description: 使用 junior-quant 的走步回测引擎做离线冒烟、历史样本外回放或对照实验，检查训练窗口、调仓与净值统计。
+---
+
+# 运行走步回测
+
+在仓库根目录使用带 `ml` 依赖的 Python。先固定标的池、日期、费用、训练天数、测试天数、滚动步长和标签跨度。`horizon` 控制标签跨度，交易频率由 `multifactor.select` 的调仓设置控制。
+
+## 纯离线示例
+
+以下代码只替换成分和日线取数，用合成数据运行真实的走步引擎。示例 YAML 的日期在顶层 `backtest`，走步引擎读取 `multifactor.backtest`，因此在内存复制日期并设置示例合成方式和整数缓冲名额。
+
+```bash
+python - <<'PY'
+from unittest.mock import patch
+from jq_framework.backtest import walk_forward as wf
+from jq_framework.config.loader import load_config
+from jq_framework.examples.run_demo import _synthetic_prices
+
+cfg = load_config('configs/example.yaml')
+mf = cfg['multifactor']
+mf['backtest'] = cfg['backtest'].copy()
+mf['combine'] = 'flat'
+mf['select']['turnover_buffer'] = 0
+mf['walk_forward']['weighting'] = 'ml'
+mf['walk_forward']['ml']['num_threads'] = 1
+prices = _synthetic_prices(n_sym=60, n_days=360, seed=42)
+with (patch.object(wf, 'get_index_constituents', return_value=list(prices)),
+      patch.object(wf, 'get_batch_daily', return_value=prices)):
+    result = wf.run_walk_forward(cfg, train_days=200, test_days=60, step_days=60,
+                                 horizon=5, read_only=True, verbose=False)
+print(result['n_windows'], result['n_days'], result['max_drawdown'])
+assert result['n_windows'] == 2 and result['n_days'] == 120
+PY
+```
+
+## 使用历史缓存
+
+使用自己的配置和真实数据时，移除 `patch` 和合成行情，保留 `read_only=True` 只读缓存。也可以在补齐上述配置后运行下列 CLI，默认允许取数，设置 `QUANT_STRICT_CACHE=1` 强制从缓存读取。
+
+```bash
+QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config configs/local.yaml --train-days 200 --test-days 60 --step-days 60 --horizon 5
+```
+
+- 日线缓存起点取 `multifactor.backtest.start` 向前推 `int(train_days * 1.6)` 个自然日。要严格固定首个样本外日期，另设 `multifactor.backtest.oos_start`。
+- 先看 `universe_metadata` 的成分来源、`window_reports` 的训练和测试边界。按当时成分重放需要有生效日期的历史名单。使用当期名单回填时要标明偏差。
+- API 可传 `persist_nav` 指定新的 Parquet 路径，核实文件存在及 `date`、`nav`、`bench_nav` 三列。比较两组时保持相同样本和费用，报告扣费收益、基准、最大回撤、换手、拒单和有效窗口数。合成示例仅用来验证运行流程。

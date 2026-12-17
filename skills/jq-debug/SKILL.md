@@ -1,0 +1,24 @@
+---
+name: jq-debug
+description: 在 junior-quant 中复现报错、排查配置或缓存错位、模型训练失败、预测与回测差异，并运行相关 unittest 回归测试。
+---
+
+# 定位问题
+
+从仓库根目录复现用户命令。记录解释器、当前提交、配置文件路径、日期区间、输入快照、首个异常和退出码。输出诊断时省略密钥和完整配置内容。
+
+```bash
+python -c 'import sys, jq_framework; print(sys.executable, jq_framework.__file__)'
+python -m jq_framework.examples.run_demo
+```
+
+合成示例可离线检查导入、因子和策略接口。若导入位置指向另一份检出，在当前环境运行 `python -m pip install -e .`。数据或 ML 依赖按需安装对应的 `data` 或 `ml` extra。
+
+| 症状 | 优先核对 | 定向复现 |
+|---|---|---|
+| 缺行情或日期落后 | 配置路径、缓存目录、复权类型、日线键的起点、成分覆盖 | `python scripts/preflight.py --config configs/example.yaml --start 2019-01-01` |
+| 无模型或分数为空 | 标签成熟时间、分窗样本数、早停、模型特征列顺序 | `python -m unittest -v tests.test_ml_training_contract tests.test_ml_model_store` |
+| 历史预测随未来行情变化 | 截断日、训练截止日、逐股末日 | `python -m unittest -v tests.test_daily_portfolio_asof` |
+| 目标股、权重或调仓日不同 | 同一模型、当期成分、旧持仓、委托与成交日期 | `python -m unittest -v tests.test_daily_portfolio_contract tests.test_stock_rebalance_calendar` |
+
+需要断点时执行 `python -m pdb -m unittest tests.test_daily_portfolio_asof`，用 `b 文件:行号` 定位，再用 `c` 继续。修复后重跑原失败用例及相邻模块测试。全量检查使用 `python -m unittest discover -s tests -t . -q`。报告实际运行的用例、首个失败位置和剩余未验证项。
