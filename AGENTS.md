@@ -2,6 +2,8 @@
 
 开始任务先读取 [工作范围与提交检查](skills/jq-workflow/SKILL.md)。在目标目录工作时，遵守该目录就近的项目说明。
 
+编写、修改或审查 Python 代码时，遵守 [Google Python 编码与审查规范](skills/jq-workflow/SKILL.md#google-python-编码与审查规范)，包括脚本和测试。
+
 ## 提交信息
 
 提交标题使用 `type(scope): 简短说明`，模块名必填。用一个具体动作说明改动，正文按需补充原因。提交信息中不添加 `Co-Authored-By`，研究读数、策略参数和实验裁决留在研究记录中。
