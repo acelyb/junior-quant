@@ -25,6 +25,9 @@ from jq_framework.factors.composite import load_factor, composite_score, select_
 from jq_framework.risk.timing import MarketTimer
 from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
+from jq_framework.backtest.rebalance import rebalance_due, rebalance_interval
+from jq_framework.backtest.performance import closing_nav_stats, print_performance
+from jq_framework.backtest.execution import execution_returns, vol_relative_weights
 
 
 def load_config(path: str | None = None, market: str | None = None) -> dict:
@@ -139,8 +142,10 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     # 持仓状态：{symbol: {"weight":权重, "entry_price":买入价, "entry_date":买入日}}
     holdings: dict[str, dict] = {}
     pending_trade: list[str] | None = None  # T日产生、T+1开盘执行的信号
-    days_since_rebal = 0  # 距上次重算信号的天数（rebalance_days 控制换仓频率）
-    rebalance_days = max(1, int(mf["select"].get("rebalance_days", 1)))
+    last_signal_session = None
+    rebalance_days = rebalance_interval(mf["select"], universe)
+    # 严格调仓研究按上一次有效信号计时，默认空仓后当晚重试。
+    retry_when_empty = mf["select"].get("retry_when_empty", True)
     nav = 1.0
     bench_nav = 1.0
     nav_series = []
@@ -184,6 +189,10 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
 
     for i, date in enumerate(dates):
         day_cost = 0.0
+        # Positions held immediately before the open earn the close-to-open
+        # return.  Keep this snapshot before stop/rebalance execution so an
+        # open sale does not erase its overnight PnL.
+        pre_trade_holdings = {s: dict(info) for s, info in holdings.items()}
 
         # --- (a) 开盘前先检查止盈止损（基于昨日持仓的历史买入价） ---
         # 必须在调仓前检查，否则保留持仓的 entry_price 会被重置成今天开盘价，导致永不触发
@@ -211,10 +220,8 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
             new_weights = {s: target_w for s in new_syms}
             # 波动率加权：高波动个股降权，低波动个股加权，总仓位不变
             if risk.target_vol is not None and new_syms:
-                mults = {s: risk.vol_weight_multiplier(s, date, valid) for s in new_syms}
-                total_mult = sum(mults.values()) or 1.0
-                avg_mult = total_mult / len(new_syms)
-                new_weights = {s: target_w * mults[s] / avg_mult for s in new_syms}
+                # P1-10：权重归一化唯一实现（与 walk_forward/信号侧共享）
+                new_weights = vol_relative_weights(new_syms, date, valid, risk)
             # 大盘择时仓位乘数（RSRS）：对整个组合统一缩放总仓位（满仓→底仓）。
             # 在个股波动率加权（相对权重层）之后、交易成本计算之前施加（总仓位层），
             # 串联非并联。默认关闭时 get_multiplier 恒 1.0 无开销。
@@ -250,17 +257,9 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
             holdings = new_holdings
             pending_trade = None
 
-        # --- (c) 计算当日组合收益（按持仓权重，各股当日收益） ---
-        port_ret = 0.0
-        if holdings:
-            for s, info in holdings.items():
-                df = valid.get(s)
-                if df is None:
-                    continue
-                row = df[df["date"] == date]
-                if not row.empty and len(df[df["date"] <= date]) >= 2:
-                    prev_close = df[df["date"] < date]["close"].iloc[-1]
-                    port_ret += info["weight"] * (row["close"].iloc[0] / prev_close - 1)
+        # --- (c) 计算当日组合收益：隔夜段 + 开盘后段 ---
+        # 新仓位从当日开盘价开始计收益，不能把买入前的隔夜跳空算进去。
+        port_ret, _ = execution_returns(pre_trade_holdings, holdings, date, valid)
 
         nav *= (1 + port_ret) * (1 - day_cost)
         br = bench_ret.get(date, 0.0) if not bench_ret.empty else 0.0
@@ -271,7 +270,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
         bench_series.append({"date": date, "nav": bench_nav})
 
         # --- (d) 当日收盘产生信号（次日开盘执行，rebalance_days 控制换仓频率）---
-        if days_since_rebal >= rebalance_days or not holdings:
+        if (retry_when_empty and not holdings) or rebalance_due(i, last_signal_session, rebalance_days):
             current = {s: df[df["date"] <= date] for s, df in valid.items()
                        if (df["date"] <= date).any()}
             # 打分域口径（2026-09-24 审计#11，与 walk_forward 同修）：valid 含 benchmark
@@ -279,6 +278,9 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
             # benchmark 不相交的池（csi500/csi1000 + csi300 基准）会选出池外大盘股。
             current = {s: d for s, d in current.items() if s in set(syms)}
             score = composite_score(current, factors, combine_cfg=combine_cfg)
+            score = score.dropna()
+            if score.empty:
+                continue  # 没有名单，下一个收盘继续尝试
             new_syms = select_portfolio(score, top_n, list(holdings.keys()), buffer)
             # 执行层过滤：链式 volume_surge → open_strength（T 日收盘信号 → T+1 开盘成交）。
             # 无归因 hook，直接改 new_syms；turnovers 在过滤后算，反映过滤后实际换手。
@@ -318,10 +320,9 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
             if i > 0:
                 turnovers.append(compute_turnover(new_syms, list(holdings.keys())))
             pending_trade = new_syms
-            days_since_rebal = 0
+            last_signal_session = i
         else:
             pending_trade = None  # 非调仓日不换仓，保持现持仓
-            days_since_rebal += 1
 
     # 6. 绩效统计
     result = _stats(nav_series, bench_series, turnovers, verbose)
@@ -349,52 +350,16 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
 
 
 def _stats(nav_series, bench_series, turnovers, verbose):
-    nav_df = pd.DataFrame(nav_series).set_index("date")
-    bench_df = pd.DataFrame(bench_series).set_index("date")
-
-    daily_ret = nav_df["nav"].pct_change().dropna()
-    bench_ret = bench_df["nav"].pct_change().dropna()
-
-    n_years = len(nav_df) / 252
-    total_ret = nav_df["nav"].iloc[-1] / nav_df["nav"].iloc[0] - 1
-    ann_ret = (1 + total_ret) ** (1 / n_years) - 1 if n_years > 0 else 0
-    bench_total = bench_df["nav"].iloc[-1] / bench_df["nav"].iloc[0] - 1
-    bench_ann = (1 + bench_total) ** (1 / n_years) - 1 if n_years > 0 else 0
-
-    # 最大回撤
-    peak = nav_df["nav"].cummax()
-    dd = (nav_df["nav"] / peak - 1)
-    max_dd = dd.min()
-
-    # 夏普（无风险2%）
-    sharpe = (daily_ret.mean() * 252 - 0.02) / (daily_ret.std() * np.sqrt(252)) if daily_ret.std() > 0 else 0
-    bench_sharpe = (bench_ret.mean() * 252 - 0.02) / (bench_ret.std() * np.sqrt(252)) if bench_ret.std() > 0 else 0
-
-    # 超额
-    excess = ann_ret - bench_ann
-    avg_turnover = np.mean(turnovers) if turnovers else 0
-
-    result = {
-        "total_return": total_ret, "ann_return": ann_ret,
-        "bench_total": bench_total, "bench_ann": bench_ann,
-        "excess_annual": excess, "max_drawdown": max_dd,
-        "sharpe": sharpe, "bench_sharpe": bench_sharpe,
-        "avg_turnover": avg_turnover, "n_days": len(nav_df),
-    }
-
+    result = closing_nav_stats(nav_series, bench_series)
+    result["avg_turnover"] = np.mean(turnovers) if turnovers else 0.0
     if verbose:
         print("\n" + "=" * 50)
         print("  多因子组合回测绩效")
         print("=" * 50)
         print(f"  回测天数     : {result['n_days']}")
-        print(f"  累计收益     : 组合 {total_ret:+.2%}  | 基准 {bench_total:+.2%}")
-        print(f"  年化收益     : 组合 {ann_ret:+.2%}  | 基准 {bench_ann:+.2%}")
-        print(f"  超额年化     : {excess:+.2%}")
-        print(f"  最大回撤     : {max_dd:.2%}")
-        print(f"  夏普比率     : 组合 {sharpe:.2f}  | 基准 {bench_sharpe:.2f}")
-        print(f"  平均换手率   : {avg_turnover:.2%} (单边/日)")
+        print_performance(result)
+        print(f"  平均换手率   : {result['avg_turnover']:.2%} (单边/日)")
         print("=" * 50)
-
     return result
 
 

@@ -423,6 +423,12 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
     risk_budget = risk.max_leverage if risk.max_leverage else 1.0
 
     nav = 1.0
+    # gross 口径 challenger：未经过 vol-target 的原始目标权重收益序列。
+    # 默认 actual 时不维护，保持生产路径零额外开销。
+    gross_mode = bool(getattr(risk, "enabled", False)
+                      and getattr(risk, "vol_nav_source", "actual") == "gross")
+    gross_nav = 1.0
+    prev_gross_w: dict[str, float] = {}
     nav_series, port_ret_series = [], []
     # 逐品种累计贡献（result["attribution"]）。原命名 attribution 会遮蔽同名布尔参数
     # （第四步测试抓出：遮蔽后 `if attribution:` 恒真，--attribution 开关失效——
@@ -514,7 +520,9 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
                 else:
                     factor_w_abs = {k: budget / n_vars for k in data}
             prev_weights_for_cost = dict(prev_exec_w)
-            w_s, margin_total = risk.apply(weights, margin_ratios, nav_t=nav)
+            w_s, margin_total = risk.apply(
+                weights, margin_ratios, nav_t=nav,
+                gross_nav_t=(gross_nav if gross_mode else None))
             for k in list(prev_weights_for_cost.keys()):
                 if k not in w_s:
                     prev_weights_for_cost[k] = 0.0
@@ -523,11 +531,13 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
             turnover = sum(abs(w_s.get(k, 0.0) - prev_exec_w.get(k, 0.0)) for k in allk) / 2.0
         else:
             w_s = dict(prev_exec_w)
+            weights = dict(prev_gross_w) if gross_mode else {}
             margin_total = sum(abs(v) * margin_ratios.get(k, 0.0) for k, v in w_s.items())
             cost = 0.0
             turnover = 0.0
         days_since_rebal += 1
         port_ret = 0.0
+        gross_ret = 0.0
         for var in data:
             r = roi[var].get(dt)
             if r is None or not np.isfinite(r) or np.isnan(r):
@@ -537,15 +547,21 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
                 r = 0.0
             wv = w_s.get(var, 0.0)
             port_ret += wv * r
+            if gross_mode:
+                gross_ret += weights.get(var, 0.0) * r
             var_attr[var].append(wv * r)
             weights_log[var].append(wv)
         nav = nav * (1 + port_ret) * (1 - cost)
+        if gross_mode:
+            gross_nav *= (1 + gross_ret)
         nav_series.append({"date": dt, "nav": nav})
         port_ret_series.append(port_ret)
         turnover_series.append({"date": dt, "turnover": turnover})
         cost_series.append({"date": dt, "cost": cost})
         margin_series.append({"date": dt, "margin": margin_total})
         prev_exec_w = dict(w_s)
+        if gross_mode:
+            prev_gross_w = dict(weights)
         if attribution:
             for var, sc in factor_scores.items():
                 r = roi[var].get(dt)
@@ -695,7 +711,12 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
     contract_source: dict[str, str] = {}
     for var in varieties:
         if contract == "built":
-            df = build_contract_series(var, read_only=read_only)
+            try:
+                df = build_contract_series(var, read_only=read_only)
+            except Exception as e:
+                # 单品种失败降级跳过（B 类），不杀死整个回测；无数据品种在下方汇总可见
+                print(f"[WARN] 期货品种 {var} 自建序列获取失败，跳过: {str(e)[:80]}", flush=True)
+                df = None
             # 自建帧（adj_close/adj_return/main_contract/is_roll）归一化为引擎兼容 8 列：
             #   close = adj_close（前复权价），settle = 按 adj_return 累计的价水平（TSMOM
             #   用 settle 定方向，须隔跳空连续），volume＝hold 代理（engine 只用 close/settle）
@@ -717,8 +738,12 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
                         df["is_roll"].fillna(False).astype(bool).to_numpy(),
                         index=pd.to_datetime(df["date"]))
         else:
-            df = get_futures_main_continuous(var, contract="X0",
-                                             read_only=read_only)
+            try:
+                df = get_futures_main_continuous(var, contract="X0",
+                                                 read_only=read_only)
+            except Exception as e:
+                print(f"[WARN] 期货品种 {var} 主连获取失败，跳过: {str(e)[:80]}", flush=True)
+                df = None
             contract_source[var] = "X0"
             # M3：新浪 X0 无换月标记（未 back-adjust），合约切换 ~2% 跳空逐字计入生产 P&L，
             # built 反而剔除、X0 裸奔。新浪源不提供换月标记，用 built 自建连续（read_only=True
@@ -743,7 +768,10 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
             if not df.empty:
                 data[var] = df
     if not data:
-        raise RuntimeError("无可用期货数据（品种主连拉取失败）")
+        raise RuntimeError(
+            "无可用期货数据（品种主连拉取失败）。修复：运行 "
+            "python scripts/prewarm_cache.py --futures 预热期货缓存；"
+            f"并核对 config futures.symbols 品种代码是否有效（当前: {','.join(varieties)}）")
 
     # 第二步口径 fail-loud 汇总：built 模式下兜底品种逐一点名（fetcher 侧已单品种
     # 告警，此处保证回测日志/结果里也能看到全量清单）。
