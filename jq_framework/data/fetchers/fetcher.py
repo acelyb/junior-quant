@@ -761,7 +761,7 @@ def _fetch_stock_daily_raw(symbol: str, start: str, end: str, adjust: str) -> pd
 
 def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = None,
                     adjust: str = "qfq", read_only: bool = False,
-                    skip_missing: bool = False) -> pd.DataFrame:
+                    skip_missing: bool = False, refresh_if_behind: bool = False) -> pd.DataFrame:
     """
     拉取 A 股日线。带本地 parquet 缓存 + 增量更新。
 
@@ -837,7 +837,9 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
 
     # 1) 快路径：缓存未过期，直接读
     if not _need_refresh(path, max_days):
-        return pd.read_parquet(path)
+        cached = pd.read_parquet(path)
+        if not refresh_if_behind or (not cached.empty and pd.Timestamp(cached.date.iloc[-1]) >= pd.Timestamp(end)):
+            return cached
 
     # 2) 增量路径：有缓存且距上次全量未超期 → 只补新数据（带重叠校验，审计#2/#13）。
     #    锚定新鲜门（2026-10-23 接缝加固）：距上次全量重锚超 reanchor_days 也放弃
