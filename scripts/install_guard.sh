@@ -5,13 +5,26 @@ set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+if git config --get core.hooksPath >/dev/null; then
+    echo "已配置 core.hooksPath，请核对现有钩子后再安装。" >&2
+    exit 1
+fi
+hooks=$(git rev-parse --git-path hooks)
+for hook in pre-commit commit-msg; do
+    if [ -e "$hooks/$hook" ] || [ -L "$hooks/$hook" ]; then
+        echo "$hooks/$hook 已存在，保留原钩子。请参阅 docs/code-quality.md。" >&2
+        exit 1
+    fi
+done
+mkdir -p "$hooks"
+
 # 1) pre-commit：路径 + 内容检查
-printf '#!/bin/sh\nexec python3 scripts/guard_public.py\n' > .git/hooks/pre-commit
-chmod +x .git/hooks/pre-commit
+printf '#!/bin/sh\nexec python3 scripts/guard_public.py\n' > "$hooks/pre-commit"
+chmod +x "$hooks/pre-commit"
 
 # 2) commit-msg：message 检查
-printf '#!/bin/sh\nexec python3 scripts/guard_public.py --msg-only "$1"\n' > .git/hooks/commit-msg
-chmod +x .git/hooks/commit-msg
+printf '#!/bin/sh\nexec python3 scripts/guard_public.py --msg-only "$1"\n' > "$hooks/commit-msg"
+chmod +x "$hooks/commit-msg"
 
 # 3) message 模板
 git config commit.template .gitmessage

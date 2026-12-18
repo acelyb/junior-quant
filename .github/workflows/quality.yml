@@ -1,0 +1,42 @@
+name: Python quality
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      RAYON_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install -e '.[dev,data,ml,backtrader]'
+          python -m pip check
+      - name: Check pull request
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          pre-commit validate-config
+          base=$(git merge-base "$BASE_SHA" HEAD)
+          python scripts/guard_public.py --base "$base"
+          bash scripts/check_quality.sh "$BASE_SHA"
+      - name: Run tests and report coverage
+        run: |
+          python -m coverage run -m pytest -q tests
+          python -m coverage report

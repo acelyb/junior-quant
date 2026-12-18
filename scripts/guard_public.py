@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import re
 import subprocess
 import sys
@@ -23,6 +24,7 @@ import sys
 PUBLIC_DOCS = {
     "docs/README.md",
     "docs/backtest.md",
+    "docs/code-quality.md",
     "docs/configuration.md",
     "docs/data.md",
     "docs/data-contracts.md",
@@ -85,11 +87,21 @@ ALLOW_CONTENT = {
 }
 
 
-def _staged_files() -> list[str]:
+def _staged_files(base: str | None = None) -> list[str]:
     """读取暂存路径，将重命名的目标作为新增文件检查。"""
+    args = [
+        "git",
+        "diff",
+        "--cached",
+        "--no-renames",
+        "--name-only",
+        "--diff-filter=ACMT",
+        "-z",
+    ]
+    if base:
+        args.append(base)
     out = subprocess.run(
-        ["git", "diff", "--cached", "--no-renames", "--name-only",
-         "--diff-filter=ACMT", "-z"],
+        [*args, "--"],
         capture_output=True,
         check=True,
     ).stdout
@@ -103,12 +115,12 @@ def _staged_diff_name_only(path: str) -> str:
                           capture_output=True, text=True).stdout
 
 
-def main() -> int:
-    """检查暂存文件的路径和公开范围，发现问题时返回 1。"""
+def main(base: str | None = None) -> int:
+    """检查相对指定基线的暂存文件，默认只检查本次提交。"""
     errors: list[str] = []
 
     # --- 路径检查 ---
-    paths = _staged_files()
+    paths = _staged_files(base)
     for path in paths:
         if not path.isascii():
             errors.append(f"  [路径] {path}\n         目录和文件须使用英文名称")
@@ -178,6 +190,11 @@ def check_message(msg_path: str) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] == "--msg-only":
-        sys.exit(check_message(sys.argv[2]))
-    sys.exit(main())
+    parser = argparse.ArgumentParser()
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--msg-only", metavar="FILE")
+    group.add_argument("--base", metavar="REV")
+    options = parser.parse_args()
+    if options.msg_only:
+        sys.exit(check_message(options.msg_only))
+    sys.exit(main(options.base))
