@@ -1,11 +1,8 @@
-"""preflight.py — 长任务启动前预检（修复计划 Phase 11.2）。
+"""启动长任务前只读检查本地数据和模型。
 
-把"跑 3 小时后死在数据缺失"变成"启动前 10 秒告诉你缺什么、补的命令"。
-只读检查，不拉网、不写缓存。
+使用示例：
 
-用法：
-  python scripts/preflight.py --config private/configs/config.yaml \
-      --start 2018-01-01 --end 2026-11-26 [--oos-start 2024-01-01]
+    python scripts/preflight.py --config configs/example.yaml --start 2020-01-01
 
 检查项：
   1. 日线缓存覆盖率（对照 universe；键 stock_<sym>_<adjust>_<start>）

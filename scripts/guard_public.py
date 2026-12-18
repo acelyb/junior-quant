@@ -104,6 +104,7 @@ def _staged_diff_name_only(path: str) -> str:
 
 
 def main() -> int:
+    """检查暂存文件的路径和公开范围，发现问题时返回 1。"""
     errors: list[str] = []
 
     # --- 路径检查 ---

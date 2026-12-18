@@ -1,23 +1,8 @@
-"""统一配置加载与发现链。
+"""按优先级选择一份完整配置。
 
-为什么需要
-----------
-开源后有两类使用者：
-  · 外部用户：clone 公开仓库，没有私有 submodule → 用 configs/example.yaml
-  · 仓库作者：有私有 submodule → 用 private/configs/*.yaml（含真实参数）
-
-两者代码相同、路径不同。把所有入口的 `--config` 默认值收拢到本模块，
-就能做到"代码零改动、行为随环境自动切换"。
-
-发现链（按顺序，取第一个存在的）
---------------------------------
-  1. 显式传入的 path（CLI --config）
-  2. $JQ_CONFIG 环境变量
-  3. private/configs/{market}.yaml   ← 私有 submodule
-  4. configs/{market}.yaml           ← 公开示例
-
-market 取 "futures" / "stock"，由调用方指定；不指定时按 3→4 逐级找
-futures.yaml → stock.yaml → config.yaml。
+先检查显式路径和 JQ_CONFIG，再按市场查找候选文件。未指定市场时，
+依次尝试期货、股票和通用配置。最后尝试 configs/example.yaml。
+相对路径基于仓库根目录，详见 docs/configuration.md。
 """
 from __future__ import annotations
 

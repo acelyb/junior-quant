@@ -1,9 +1,6 @@
-"""
-数据快照层：不可变冻结 + 写时复制 + 清理（验证强化与实验防重复执行计划 P1-4，2026-10-21）。
+"""冻结数据快照，通过写时复制保留刷新前的文件。
 
-背景（用户指令 2026-10-20）：取数缓存的例行刷新会回溯改写历史（qfq 前复权随除权重定
-基准 / 成分股修订 / 双源全量重拉），同一配置的历史读数随刷新漂移（五天内三次实证，
-快照机制见 docs/data.md）。本层把"改写"变成"另存一份"：
+复权基准和成分修订可能改变历史数据。快照使用方法见 docs/data.md。
 
 - freeze(): 硬链接整目录复制（cp -al）把缓存状态冻结为 data/snapshots/<id>/。
   全部缓存写入均经 fetcher._atomic_write_parquet（mkstemp 唯一临时名 + os.replace
@@ -12,23 +9,17 @@
 - freeze_barrier(): 挂在 _atomic_write_parquet 入口——每天第一次内容改写前先冻结旧
   状态（当日幂等，双检 + flock）。保证任何改写发生前其"改写前状态"已留存，
   快照代际连续：S_n = 第 n 次刷新前状态。
-- 钉住回测: compare_ml --snapshot <id> 自动设置 QUANT_CACHE_DIR=快照目录 +
-  QUANT_STRICT_CACHE=1（环境变量随进程树传播到 worker）→ 严格 cache-only：
-  命中即读（跳过 TTL），未命中 fail-loud 报错退出，绝不拉网、绝不写快照。
-  注意：现有 read_only 模式未命中会回退拉取（worker 预热兜底语义），与严格模式不同，
-  严格模式才承担"不可变保证"，二者不得混用。
-- 指纹兼容: 与原 scripts/world_fingerprint.py（P0-3）算法逐字一致——
-  sha1(universe | const_{u}.parquet 内容 sha1 | 全缓存 (文件名,大小,mtime_ns) 排序摘要)。
-  硬链接保留 mtime_ns → 对快照目录重算指纹 = 冻结时刻的指纹，历史登记行（如
-  7f125bd0…）可直接作为钉住 run 的对照指纹。登记簿列名已改为 snapshot_fingerprint，
-  指纹值与全部历史行兼容。
+- 复跑时将 QUANT_CACHE_DIR 指向快照，并设置 QUANT_STRICT_CACHE=1。
+  严格模式跳过 TTL 检查，缺少缓存时报错。仅设置 read_only 不能替代严格模式。
+- 指纹结合股票池、成分文件内容和缓存文件的名称、大小及修改时间。
+  硬链接保留文件时间戳，可用于比对冻结前后的指纹。
 - gc(): 登记簿 reports/trial_registry.csv 仍引用的 + 最新 keep_newest 份保留，
   其余删除；检测到回测进程运行时拒绝执行。
 
 环境变量（与既有 QUANT_CACHE_DIR 同约定，见 fetcher._load_config）：
   QUANT_SNAPSHOTS_ROOT  快照根目录（默认 data/snapshots；测试隔离用）
   QUANT_SNAPSHOT_BARRIER=0  紧急关闭改写前屏障（默认开）
-  QUANT_STRICT_CACHE=1  严格 cache-only（compare_ml --snapshot 自动设置）
+  QUANT_STRICT_CACHE=1  严格只读缓存
 """
 from __future__ import annotations
 

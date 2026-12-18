@@ -1,18 +1,10 @@
-"""fetcher_consensus.py — 分析师一致预期拉取（tushare 历史发布会时点）。
+"""按发布时间拉取分析师一致预期。
 
-为什么:akshare 免费源(stock_profit_forecast_em/ths)只给"当前快照"(对未来年的最新预测,无历史
-发布时点),做不了横截面历史门1(无每种预测的发布时点)。tushare `pro.consensus()` 返回历史不同时点
-的一致预期,是唯一能做历史门1的形态(接入依赖见 README.md)。
+当前快照无法说明历史时点可见的预测。历史查询使用 Tushare 的
+pro.consensus()，接入依赖见 README.md。
 
-落盘:data/cache_consensus/consensus_{symbol}.parquet，主键 date(发布会时点)。对齐资金流增量范式。
-
-接入共享设施（统一限流+选库）:
-- 限流:Shared retry_backoff（指数退避重试）走 data/fetchers/_ratelimit.py
-- 选库:注册进 SourceRegistry("consensus")；未来 akshare 快照若补全历史发布会时点可加一源
-
-用法:
-  TUSHARE_TOKEN=xxx python -m data.fetchers.fetcher_consensus --index csi1000
-⚠️ consensus 是收费/较高权限接口,权限不足报错同 moneyflow QUOTA 处理。
+缓存按代码分别保存，以发布日期为键。配置访问权限后从仓库根目录运行
+python -m jq_framework.data.fetchers.fetcher_consensus --help 查看选项。
 """
 from __future__ import annotations
 
@@ -28,7 +20,7 @@ sys.path.insert(0, str(PORT))
 
 DATA_CONSENSUS = PORT / "data" / "cache_consensus"
 
-# consensus 落盘列(取对门1有用的核心字段)
+# 保存带发布时间的预测字段。
 KEEP_COLS = ["report_date", "period", "target_price", "avg_score", "total_score",
              "pred_min", "pred_max", "pred_var"]
 

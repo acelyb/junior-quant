@@ -1,21 +1,12 @@
-"""fetcher_fundflow.py — 主力资金流统一拉取，按 source 选 efinance(浅史) / tushare(深史)。
+"""按来源获取资金流数据，统一列名后按日期合并到各标的的 Parquet 文件。
 
-同一 canonical 落盘（对齐 fundflow_schema.CANONICAL_COLS）：fundflow_offline/data_fundflow/ff_{symbol}.parquet
-efinance 免费浅史(最近~120日) 与 tushare 深史(2018+,需 token/积分) 写**同目录同名文件**，用
-merge_fundflow 按 date 覆盖互相续 → 无缝合成 2018-2026 全史 → fundflow_factors.py 直接消费。
+不同来源可能覆盖不同的时间段。批量请求使用限流和退避重试，
+增量请求从已有数据末日之后开始。请核对实际覆盖范围。
 
-设计（选库+存储兼容示范）：
-- 选库：SourceRegistry 注册 fundflow 的 efinance/tushare 两个 Source；--source 选择，缺省 tushare 优先
-- 限流：Shared retry_backoff（指数退避重试）+ Throttle（批量最小间隔）统一走 _ratelimit
-- 增量：读已有 parquet 末日期 → 拉 last_date+1 之后 → merge_fundflow(existing, new)
-- 断点续：跳过已有 ff_*.parquet；连续失败(封禁)暂停等待
-- 防呆：增量模式若静默续浅史而最早日期 < 深史起点，提示需 --full
+此入口需要额外的表结构模块和所选来源的 SDK。详见 README.md 的数据源附加依赖。
+具备上述依赖后，可运行以下命令查看参数。
 
-用法：
-  # 全量深史（首次，2018 起，需 TUSHARE_TOKEN）：
-  TUSHARE_TOKEN=xxx python -m data.fetchers.fetcher_fundflow --source tushare --index csi1000 --full
-  # 日增（eFinance 浅史兜底，免费）：
-  python -m data.fetchers.fetcher_fundflow --source efinance --index csi1000
+    python -m jq_framework.data.fetchers.fetcher_fundflow --help
 """
 from __future__ import annotations
 
@@ -31,8 +22,7 @@ import numpy as np
 PORT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(PORT))
 
-# 存储契约（唯一真源）：fundflow_schema 已写好 canonical 列 + tushare 列映射 + merge。
-# 本项目路径在根:fundflow_offline/fundflow_schema.py
+# 表结构模块负责定义统一列、来源映射和合并规则。
 FUNDFLOW_ROOT = PORT / "fundflow_offline"
 DATA_FUNDFLOW = FUNDFLOW_ROOT / "data_fundflow"
 

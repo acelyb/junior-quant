@@ -1,19 +1,14 @@
-"""futures_contract_diff_audit.py — X0 vs built 信号差异审计（期货CTA_强化计划 第二步）。
+"""比较原始主连与自建连续行情对信号方向的影响。
 
-切换生产口径（config futures.contract: X0 → built）前回答一个问题：
-**原始主连 X0 上的信号被换月跳空翻转过多少**。逐品种用生产策略
-tsmom_carry_cta 的两个独立实例分别吃 X0 / built(自建换月复权) 序列，
-carry 同源注入（差异只来自价格口径——TSMOM 腿的 settle/250 日累计收益），
-按引擎同款喂数语义（信号用 dt 之前 bars、carry 用 ≤ dt）在公共交易日轴上
-逐日比对方向。
+在共同交易日上用两个独立实例分别计算信号。两个实例的参数和展期数据
+相同，价格序列分别来自原始主连与自建连续行情。
 
 口径细节：
   - built 判据 = 归一化后帧有无 adj_close（与引擎/每日信号 fail-loud 同根）；
     无 adj_close 的品种（build 兜底返 X0）两口径同数据 → 无差异可比，标跳过。
   - 预热期（bars < lookback+1）双方都是 hold，不算可比日——避免把"信息不足
     阶段的一致"混进一致率。carry 同源 → carry 腿逐日同分，差异全归 TSMOM 腿。
-  - built 覆盖起点随日历滚动（逐月枚举近 years_back=5 年合约，最早合约挂牌
-    ≈ 2020-01），公共轴起点由 built 决定，审计结论限于该样本段。
+  - 比较区间取两种行情的公共日期，结果仅适用于各自覆盖的区间。
 
 产物（read_only 只读缓存、单进程串行、不拉网）：
   reports/futures_contract_diff.csv        逐品种汇总（可比日/不一致数/率/换月日数）
@@ -46,7 +41,7 @@ from jq_framework.data.fetchers.fetcher_futures import (
 
 
 def _strategy_instances(strat_cfg: dict) -> tuple:
-    """两个全新策略实例（X0 侧 / built 侧），参数来自 config 生产注册。"""
+    """从配置构建两个独立的策略实例。"""
     from jq_framework.signals.daily_runner import build_strategy
     s1, _ = build_strategy(strat_cfg)
     s2, _ = build_strategy(strat_cfg)

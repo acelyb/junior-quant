@@ -1,40 +1,12 @@
-"""
-仓位层 CPPI（恒定比例组合保险）实时缩放器。
+"""按组合净值逐日计算恒定比例组合保险（CPPI）的仓位系数。
 
-定位（重要）：这是**仓位层**非选股层，与 factors/ 截面选股正交：
-- 选股层（composite_score）定"买什么"——横截面排序，21 天周期重排 + turnover_buffer
-- 仓位层（本模块）定"配多少"——时间序列，逐日对组合总仓位施加系数 w∈[w_min, w_max]
-两者串联：个股目标权重 = 选股等权(或波动率加权) × CPPI 系数 w。CPPI 只缩总仓位，
-不碰个股相对权重，不触发选股——这与净值层仿真（overlay_cppi.py）假设逐字一致。
+前一日净值超出保护底线的部分构成安全垫。用安全垫占净值的比例乘以
+放大系数，再限制到 [w_min, w_max]。启用高水位锁定时，底线随净值新高上移。
 
-为什么 CPPI 不能像 RSRS（risk/timing.py）那样预计算查表：
-  RSRS 乘数依赖外生指数（high/low），回测前一次性算好 {date: mult} 字典，回测中 O(1) 查表，
-  且只在调仓日缩放 new_weights（持仓权重调仓日重建、非调仓日原样保留）。
-  CPPI 乘数依赖**内生 nav**（cushion = V - floor，V 是组合自身净值，逐日变），无法预计算——
-  必须回测中逐日 update(nav)。用户确认日频 CPPI：每个交易日都按 t-1 nav 重算 w 驱动 t 日收益，
-  非调仓日也必须缩仓，否则 21 天里 20 天仓位不受控（RSRS 只在调仓日缩权重的路径走不通）。
-  故 CPPI 在 walk_forward 的 **port_ret 层**施加（对当日组合收益乘 w），而非权重层。
+系数作用在当日组合收益上，非调仓日也要更新。它不改变个股间的相对权重。
+底线以下使用 w_min，若下限为零，组合可能长期保持空仓。
 
-机制（与 overlay_cppi.py:simulate_cppi 同口径）：
-  cushion(t-1) = max(V(t-1) - floor(t-1), 0)
-  w(t) = clip(cushion/V(t-1) × M, w_min, w_max)
-  V(t) = V(t-1) × (1 + w(t) × r(t))
-  floor 锁高水位（lock_high_water=True）：floor = hwm × floor_pct，hwm = 历史最高 V。
-  涨→cushion 厚→w 升（虚拟加仓）；跌→逼近 floor→w 降（虚拟减仓）；触底→w=w_min（不全空）。
-  左侧数值驱动，不依赖趋势判断，熊市反弹不会重满仓（补 RSRS 短板）。
-
-三个必须（净值层验证 [[cppi-overlay-validated]]）：
-  1. w_min>0 底仓：纯 CPPI（w_min=0）有 cash-lock——V 跌破 floor 仓位归零永久清仓踏空牛市。
-  2. lock_high_water=True：固定 floor 在上涨 nav 上失效（净值涨高 cushion 巨大恒满仓）。
-  3. w_max≤1 纯多头不杠杆。
-
-防未来函数：update(nav_t) 用 t-1 收盘 nav 算 w_t，喂 t 日 port_ret，无未来函数泄漏。
-
-四硬约束（与 risk/timing.py 同）：
-- Windows：纯标准库 + numpy，无文件 I/O
-- 正确性：单实例有可变状态（hwm），但每 run_walk_forward 只创建一个实例跨窗口延续，
-  线程内顺序调用，不存在并发写；get_multiplier 接口保留兼容但走 update 实时路径
-- 资源：update O(1)，回测主循环每日一次，零额外开销
+高水位由实例保存，跨窗口顺序更新。同一个实例不可同时用于多个独立回测。
 """
 from __future__ import annotations
 
@@ -157,7 +129,7 @@ def _smoke():
         # 但 timer 是顺序调用 navs[0..4]，simulate 的 V[t-1] 是仿真净值非原始 nav。
         # 两者口径不同（timer 喂原始 nav 序列 vs simulate 喂满仓 nav 算仿真 V），
         # 故只在"满仓 nav 即原始 nav"的简化下可比——此处仅校验首点 w[0]=1.0 一致，
-        # 完整口径校验由真实回测 A/B 承担（见计划 §3）。
+        # 该检查仅覆盖构造的净值序列。
         print(f"simulate_cppi w[0]={w_sim.iloc[0]:.3f} vs timer w[0]={ws[0]:.3f} "
               f"{'match' if abs(w_sim.iloc[0] - ws[0]) < 1e-9 else 'DIFFER(口径差异,见注释)'}")
     except ImportError:

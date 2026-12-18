@@ -1,22 +1,8 @@
-"""
-A 股日线 OHLCV 日内增强执行层：放量过滤 + 开盘强度过滤。
+"""在生成待执行目标前按日线和分钟行情过滤标的。
 
-与 backtest/limits.py 同层、同性质——成交执行语义，非选股 alpha。在 select_portfolio
-选出 top_n 之后、pending_trade 赋值之前调用，滤掉"近 N 日放量不达标"/"开盘下行"的票
-（关注度/流动性不足、买点时点差）。日线 high/low/volume 是已被选股层丢弃的日内摘要，本模块
-把它们重新用于执行层过滤（"低频选股 + 高频 overlay 两段式"的 overlay 侧）。
-
-为什么不进 composite_score（选股层）：放量/开盘强度是关注度/流动性/时点信号，无方向性 alpha
-（放量上涨与放量下跌方向相反）。base.py 的方向约定写死"因子值越大→预期收益越高"，硬塞进
-打分会引入方向噪声；且 twolevel 族内正交会从 momentum 里扣掉伪相关线性部分，削弱真信号。
-故放执行层独立过滤，训练段 IC 权重逐字不变，delta 干净归因到成交时点。
-
-性质：无状态、纯 pandas → 线程安全（回测循环单线程）；无 path/os/文件 I/O →
-Windows 安全；只在调仓日对 top_n 只票算几个比值，无新瓶颈。
-
-链式：volume_surge 先 → open_strength 后，输入用前一因子输出的 _pending。两因子
-计数器分开记录剔除力度，delta 是叠加效果（无法干净拆分单因子贡献，归因 hook A 仍记
-选股层 new_syms 不被污染）。
+过滤器只处理已选名单，不参与因子评分和训练。串联时，下一个过滤器
+接收上一步保留的标的。按步骤分别记录剔除和回补数量，核对最终名单
+时还需考虑最少保留数量与缺失行情的处理方式。
 """
 from __future__ import annotations
 
@@ -171,12 +157,8 @@ def filter_by_amplitude(
     """振幅硬过滤 + 最小保留数兜底（分钟级 high/low/close 信号，第三日内因子）。
 
     用分钟 valid_min：取到 date 当日及之前的 bar，window 根 bar 的
-    (max_high - min_low)/close[-1] = 振幅。IC 实测为负（IC=-0.108 t=-2.02，振幅大→未来
-    收益差，"日内剧烈波动=出货/分歧"），故信号返回 **-振幅**，复用 >=threshold 的"通过下限"语义：
-        -amp >= threshold  ⇔  amp <= -threshold   （保低振幅、滤高振幅）
-    threshold=0.0 = 振幅非负（最宽松，默认）；配负 threshold 收紧（如 -0.05=振幅≤5%）。
-    direction 不可写反：振幅恒 ≥0，若直接用 +振幅 配正 threshold 会全通过、配负 threshold 亦全通过，
-    取负后下限语义才正确生效。与因子 docstring"负 IC 配负 threshold"意图一致（此处以取负实现，等价）。
+    振幅 = (max_high - min_low) / close[-1]。将振幅取负后与下限比较，
+    通过条件为振幅不超过 -threshold。最终数量还受最少保留比例约束。
 
     语义/参数/返回口径与 filter_by_open_strength 完全同构，只信号函数换为 -振幅。
     性质同：纯 pandas 无状态无 os/path（Windows 安全、线程安全），只在调仓日对 top_n 只算。

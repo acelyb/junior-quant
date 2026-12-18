@@ -40,7 +40,7 @@ from jq_framework.signals.ml_model_store import (
 
 
 def load_config(path: str | None = None, market: str | None = None) -> dict:
-    """加载配置。path=None 时走发现链（private/configs → configs → config.yaml）。"""
+    """加载指定配置，未指定路径时使用框架的配置查找顺序。"""
     from jq_framework.config.loader import load_config as _framework_load
     return _framework_load(path, market)
 
@@ -176,9 +176,7 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
 
     if verbose:
         print(f"拉取 {universe} 成分股日线 ...")
-    # 起点必须与训练器逐字相同（serving_train_start）：缓存键含起点，起点不同即读到
-    # 另一份刷新节奏独立的文件，信号会在无告警的情况下陈旧（2026-10-29 修：原实现
-    # 走默认 2020-01-01，读到停在 10-09 的旧键，而生产键已到 10-28）。
+    # 缓存键包含起点，训练和预测必须读取同一份日线。
     fetch_start = data_start or serving_train_start(cfg)
     if price_dfs is None:
         syms = get_index_constituents(universe, read_only=read_only)
@@ -228,9 +226,7 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
                              if factor.name in factor_weights and float(factor_weights[factor.name]) != 0.0]
         score = composite_score(price_dfs, score_factors, combine_cfg=combine_cfg)
 
-    # 选股：top_n + 换手缓冲。top_n 优先取 ml_serving.top_n（生产信号口径，与 config
-    # 全局 select.top_n 的回测基线值解耦）；buffer 分池解析（镜像回测 buffer_by_universe
-    # 优先级，修复审计#5 信号侧分池参数断层——csi1000 生产口径 buf16 而非全局 buf4）
+    # 服务配置优先指定目标数量，缓冲名额先看分池设置，再回退到全局。
     ms = mf.get("ml_serving", {}) or {}
     sel = mf.get("select", {})
     top_n = ms.get("top_n") or sel.get("top_n", 20)

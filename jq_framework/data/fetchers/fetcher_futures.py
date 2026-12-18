@@ -45,18 +45,13 @@ from jq_framework.data.fetchers.fetcher import (
     _normalize_futures,
 )
 from jq_framework.data.fetchers import snapshot as _snapshot
-# 共享限流/重试原语：M4 carry 批量回填（2018 起 ≈ 3.4 万次逐日调用）靠它防东财限流
+# 批量回填复用限流和重试机制。
 from jq_framework.data.fetchers._ratelimit import Throttle, retry_backoff
 
 # 主连口径：新浪连续合约代码后缀。默认主信号 X0，其余对照。
 CONTINUOUS_CONTRACTS = {"X0", "X88", "X99"}
 
-# carry 数据源缺口（实测 2026-09-18）：这 6 个品种东财 get_roll_yield 与新浪逐合约价
-# 均无期限结构数据（东财 JSONDecodeError / 新浪只认主连代码无逐合约价）→ **无法算 carry**。
-# get_roll_yield_series 对它们必须短路返回空，否则 default start(2018) 起逐日重拉
-# 只是反复重试权威性空数据：每品种 ~2000 天 × retry_backoff(≈10s/天) ≈ 数小时/次拉取，
-# 且 max_cache_days=1 的旧空缓存过期后每次 walk-forward 都会重拉一遍 → 病理级卡死。
-# 只影响 carry 腿；TSMOM/低波等价格类因子不受影响。
+# 跳过已知缺少期限结构数据的品种，避免逐日重试无结果的请求。
 NO_CARRY_SOURCE = {"I", "JM", "J", "M", "Y", "P"}
 
 
@@ -423,11 +418,7 @@ def normalize_built_frame(df: pd.DataFrame) -> pd.DataFrame:
     if "adj_close" not in df.columns:
         return df
     df["close"] = df["adj_close"]
-    # S4 兑现（2026-10-14 修正）：settle 一律按 adj_return 累计重建。原实现"settle
-    # 缺失/全 0 才重建"的守卫在真实数据上永不触发（拼接 settle 恒有真值，仅零星
-    # 源穴点为 0 → inf 收益），TSMOM(settle 优先)吃到未复权含换月跳空的原始拼接
-    # settle——实测 RB 2021-11-16 换月日 settle 单日 −9%。连续性 > 结算价基差：
-    # 定方向只需隔跳空的价水平（与 walk_forward built 分支注释的既定语义一致）。
+    # 按复权收益重建连续结算价，避免原始合约拼接的换月跳空影响信号。
     if "adj_return" in df.columns:
         df["settle"] = (1.0 + df["adj_return"]).cumprod()
     for c in ("open", "high", "low", "volume"):
@@ -594,7 +585,7 @@ def _fetch_roll_yield_series(var: str, start_day: str | None,
         start_day = (datetime.now() - timedelta(days=3 * 365)).strftime("%Y%m%d")
     days = _trading_days(var, start_day, end_day)
     rows = []
-    # M4 批量回填（2018 起 ≈ 3.4 万次逐日调用）须节流 + 退避，防东财 JSONDecodeError/IP 限流
+    # 按日回填需要限流并在失败后退避。
     th = Throttle(min_interval=0.1)
     for d in days:
         try:

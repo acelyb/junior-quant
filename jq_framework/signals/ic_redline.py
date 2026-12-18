@@ -1,37 +1,18 @@
-"""signals/ic_redline.py — 滚动 OOS IC 红线（验证强化与实验防重复执行计划 P2-1，2026-10-22）。
+"""按服务窗口监控历史模型的样本外 Rank IC。
 
-服务模型预测力监控：每次重训时回溯评估"结果已完整"的历史 artifact 在其服务窗口内的
-真实 OOS 截面 rank-IC——Spearman(模型预测分, 未来 horizon 日 close-to-close 收益)，逐日
-截面、服务窗内取均值，追加 reports/signal_health.csv。滚动 K 窗均值 < 历史分布 P5 →
-fail-loud（train_ml_daily 不落盘新 artifact + exit 1 + 保旧 artifact），与新鲜度红线
-（ml_serving.max_age_days）同级。
+只在前瞻标签已到期后评估。按日计算模型分数和未来收益的秩相关，
+再求服务窗口均值。参考分布排除最近的滚动窗口，以免阈值受待检数据影响。
+有效历史不足时只记录。模型契约和样本口径决定哪些记录能用于比较。
 
-时间对齐（为何评估"上上个"artifact）：h10 前向收益在评分日 u 之后第 horizon 个交易日
-才完整——重训日 t 的上一份 artifact（data_end≈t−10）服务期 (t−10, t] 的结果尚未走完，
-可评估的最新完整窗口 = 上上份 artifact 的服务期。缺口由多 artifact 追评机制自然补齐
-（停机数日后的重训会连评多个窗口）。
-
-参考分布自累积（同口径原则）：signal_health.csv 自身的 ic_mean 列按重训节奏（默认 10
-交易日）一行行累积——参考分布与被监控读数同训练口径（服务端扩展窗）、同节奏、同截面
-惯例，无需离线回测先验。参考行 = 有效行去掉最近 k_rolling 行（近期读数若同时进参考会
-把 P5 拉向自己、门自我抵消），故武装条件是**有效行数 ≥ min_rows_arm + k_rolling**
-（默认 8+6=14 行 ≈ 140 个交易日 ≈ 半年多）；未达前只记录不武装（引导期）。武装后每次
-重训用参考行的 P5 作阈值。离线回测先验（walk_forward 逐窗 IC 落盘后钉快照重跑一次）
-可作为后续补充，但训练口径差异（滚动 252 日 vs 服务端扩展窗）会让阈值偏松偏紧不可控，
-默认不用。
-
-评估口径（与训练/信号侧逐字同源，防"监控口径 ≠ 生产口径"的假红线）：
-- 特征 = composite_ml._build_feature_matrix（NaN→当日截面列均值填）
-- 标签 = factors.ic._future_return（horizon 日 close-to-close）
-- 截面 = 传入的 valid 池（train_ml_daily 侧=universe∪基准跟随池[∪宽训练池]，与训练同池）
+- 特征矩阵与评分端一致，缺失值按当日截面列均值填充。
+- 标签由预测跨度内的收盘收益构造。
+- 截面以调用者提供的有效标的为准。
 - artifact 因子装配契约 vs 当前 config 不一致 → 该行 status=contract_mismatch、ic 置空
   （旧 artifact 不能用新因子集忠实评估；不进参考分布、不触发门）
 
-config ml_serving.ic_redline 可覆盖参数（enabled/k_rolling/min_rows_arm/csv_path）；
-缺省用本模块默认值（批处理运行期间不写 config.yaml——场景 config_hash 逐场景合并自
-磁盘配置，批中改动会撕裂批内 hash 一致性；配置块在批后补，见 train_ml_daily 注释）。
+配置项包括 enabled、k_rolling、min_rows_arm 和 csv_path。
+在训练成功后、保存模型前调用。
 
-用法（由 train_ml_daily 在训练成功后、落盘前调用）：
     from jq_framework.signals.ic_redline import evaluate_oos_ic
     gate = evaluate_oos_ic(models_dir=..., horizon=..., valid=..., all_dates=...,
                            factors=..., series_caches=..., cfg=cfg)
@@ -175,7 +156,7 @@ def evaluate_oos_ic(models_dir: str, horizon: int, valid: dict, all_dates: list,
                     health_csv: str | Path | None = None, verbose: bool = True) -> dict:
     """回溯评估全部"结果已完整且未评过"的 artifact 服务窗口，追加 signal_health.csv。
 
-    必须在 train_ml_daily 训练成功后、save_model_artifact 前调用（fired → 调用方
+    在训练完成后、save_model_artifact 前调用（fired → 调用方
     exit 1 不落盘）。factors/series_caches 复用重训现场（零额外装配成本）。
     返回门状态 dict（含本次评估行数与 fired）。
     """
@@ -297,10 +278,7 @@ def evaluate_oos_ic(models_dir: str, horizon: int, valid: dict, all_dates: list,
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             csv.DictWriter(f, fieldnames=_COLUMNS).writeheader()
 
-    # 门核对（读取含历史的全量行；引用历史而非仅本次新行）
-    # 首次运行 new_rows 为空 → csv 从未被创建，读取须容忍缺失（按空处理）：
-    # 原实现在此 open 不存在的文件抛 FileNotFoundError，导致 IC 红线自上线以来
-    # 首次运行必然崩溃、且崩溃点位于 train_ml_daily 落盘之前（新 artifact 一并丢失）。
+    # 首次运行可能没有到期样本，此时历史文件尚未创建。
     if csv_path.exists():
         with open(csv_path, newline="", encoding="utf-8") as f:
             all_rows = list(csv.DictReader(f))

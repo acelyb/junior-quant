@@ -14,9 +14,7 @@
 为什么截面回归而非分组：因子间相关（size 与 value 在小盘池正相关），回归能控制相关性给独立贡献；
 分组会把相关因子的贡献重复计算。
 
-用法：python attribution.py --universe csi1000 [--weighting ic] [--rebalance-days 1]
-默认复用 config.yaml 的 multifactor 设置（生产口径 top_n=20/buffer=4/rebalance=1，见 [[topn-20-vs-50-ab]]），
-可命令行覆盖关键旋钮做敏感性测试。
+参数以 multifactor 配置为基础，可使用命令行选项覆盖。
 """
 from __future__ import annotations
 

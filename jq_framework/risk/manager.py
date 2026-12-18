@@ -49,7 +49,7 @@ class RiskManager:
         # 路径类(trailing)止盈止损。无状态：峰值浮盈从 df 的[entry_date,date]区间推导。
         # --- 止盈侧 trail（锁大利润回吐）---
         # trail_pct：从峰值浮盈回落该比例即落袋。trail_activate：峰值浮盈需先达该激活线才启动
-        #（默认=trail_pct，但生产应设高激活线如+15%，避免对微利头寸过早设回撤线误杀）。
+        # 未显式指定激活线时沿用 trail_pct。
         self.trail_pct = trail_pct
         self.trail_activate = (trail_activate if trail_activate is not None
                                else (trail_pct if trail_pct is not None else None))

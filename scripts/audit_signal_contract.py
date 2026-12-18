@@ -61,7 +61,7 @@ def main() -> None:
     mf["universe"] = args.universe
     mf["benchmark"] = args.universe
     # daily_portfolio 优先读取 ml_serving.universe；审计必须把服务池也钉到
-    # 回测池，否则默认生产 csi1000 会和这里的 csi500 形成静默错比。
+    # 回测池，避免两个入口使用不同的股票池。
     mf.setdefault("ml_serving", {})["universe"] = args.universe
     mf["walk_forward"]["weighting"] = "static"
     mf["backtest"]["start"] = args.start
