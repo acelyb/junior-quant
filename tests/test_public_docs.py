@@ -49,6 +49,19 @@ class PublicDocsTest(unittest.TestCase):
         """An approved path still requires a content check."""
         self.assertEqual(self._check("docs/data.md", "年化" + "12%"), 1)
 
+    def test_review_base(self) -> None:
+        """Use the PR base only when supplied and check rename targets."""
+        with mock.patch.object(guard_public.subprocess, "run") as run:
+            run.return_value.stdout = b"docs/notes.txt\0"
+            for base in (None, "abc123"):
+                with self.subTest(base=base):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(guard_public.main(base), 1)
+                    args = run.call_args.args[0]
+                    self.assertIn("--cached", args)
+                    self.assertIn("--no-renames", args)
+                    self.assertEqual("abc123" in args, base is not None)
+
     def test_example_settings(self) -> None:
         """Check the guide against the shipped example configuration."""
         root = Path(__file__).resolve().parents[1]

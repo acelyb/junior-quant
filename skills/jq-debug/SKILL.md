@@ -26,3 +26,7 @@ python -m jq_framework.examples.run_demo
 | 目标股、权重或调仓日不同 | 同一模型、当期成分、旧持仓、委托与成交日期 | `python -m unittest -v tests.test_daily_portfolio_contract tests.test_stock_rebalance_calendar` |
 
 需要断点时执行 `python -m pdb -m unittest tests.test_daily_portfolio_asof`，用 `b 文件:行号` 定位，再用 `c` 继续。修复后重跑原失败用例及相邻模块测试。全量检查使用 `python -m unittest discover -s tests -t . -q`。报告实际运行的用例、首个失败位置和剩余未验证项。
+
+## 复现 PR 检查
+
+按[代码质量指南](../../docs/code-quality.md)核对开发环境，先复现失败的检查，再运行相关单测。pytest 也会收集现有 unittest 用例。排查覆盖率变化时先核对测试范围和统计的源码目录。

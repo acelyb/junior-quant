@@ -1,0 +1,72 @@
+# 代码质量与提交检查
+
+[文档索引](README.md) · [开发工作流](../skills/jq-workflow/SKILL.md) · [检查配置](../pyproject.toml)
+
+## 第一次使用
+
+在仓库根目录用 Python 3.12 创建独立开发环境。安装需要联网。已有环境可以跳过创建步骤，先确认激活的是本项目的环境。
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[dev,data,ml,backtrader]'
+python -m pip check
+pre-commit validate-config
+```
+
+如需每次提交自动检查，在激活环境后运行一次以下命令。以后打开新终端，先运行 `source .venv/bin/activate`。
+
+```bash
+pre-commit install
+git config --local commit.template .gitmessage
+```
+
+[钩子配置](../.pre-commit-config.yaml)包含公开文件、Python 质量和提交信息检查。已有普通 Git 钩子时，pre-commit 默认把旧钩子保留为 `.legacy` 并一起运行。旧守卫可能重复检查。不要用覆盖安装。只需公开守卫时可单独用 `sh scripts/install_guard.sh`，遇到已有钩子会停止。
+
+## 每次改完代码
+
+1. 按路径暂存要提交的文件，用 `git diff --cached` 核对内容。未跟踪、未暂存的改动不在本次检查范围内。
+2. 运行 `pre-commit run`。它临时隐藏未暂存改动，结束后还原。按报错的文件和行号修复，重新暂存后再检查。提交信息在实际提交时单独检查。
+3. 运行相关测试。准备 PR 时，在没有未暂存 Python 和配置改动的情况下执行下面的完整检查。
+
+```bash
+git fetch --no-recurse-submodules origin
+base=$(git merge-base origin/main HEAD)
+python scripts/guard_public.py --base "$base"
+bash scripts/check_quality.sh origin/main
+python -m coverage run -m pytest -q tests
+python -m coverage report
+```
+
+[PR 检查](../.github/workflows/quality.yml)对目标为 `main` 的 PR 运行，按 PR 源版本和目标版本的共同祖先计算差异。上面的本地命令还会包含暂存内容。遇到找不到共同祖先时先检查分支和浅克隆历史。
+
+| 检查 | 哪些情况需要处理 |
+|---|---|
+| [公开守卫](../scripts/guard_public.py) | 检查新增和修改的文件路径与正文。新文档先核对公开范围，再更新索引和允许清单 |
+| [增量检查](../scripts/check_quality.sh) | diff-quality 按 Ruff 报告的行号筛选新增和修改行。新文件及重命名目标还要整文件通过 Ruff、格式和 mypy 检查 |
+| `python -m mypy` | 固定检查配置中列出的 7 个文件。跳过未列出的导入实现，忽略缺失的导入类型信息 |
+| pytest 与 coverage.py | pytest 兼容现有 unittest 用例。失败的测试拦截 PR 检查，覆盖率统计 `jq_framework` 的语句和分支，暂不设最低值 |
+
+Ruff 覆盖行宽、命名、导入顺序、类型标注和文档字符串等规则。错误定位在未改动行时可能漏报。审查时按 [Google Python 规范](../skills/jq-workflow/SKILL.md#google-python-编码与审查规范)复核接口、异常处理和资源释放。用 `ruff format --diff 文件路径` 预览格式差异，避免重排无关代码。
+
+## 首次盘点与修复顺序
+
+用本页环境和本次配置扫描基于 `862d3cc` 的工作树。下列命令用于全量盘点，发现历史问题会返回非零。告警数按规则计，同一行可有多条。
+
+```bash
+ruff check --statistics .
+ruff format --check .
+ruff check --select C901 .
+python -m mypy jq_framework
+```
+
+| 范围 | 首次结果 |
+|---|---|
+| 130 个 Python 文件 | Ruff 4,204 条，其中行宽 2,537 条，宽泛异常捕获 78 条。111 个文件有格式差异 |
+| 框架包 | mypy 检查 61 个文件，44 个文件共 211 条问题 |
+| 函数复杂度 | 57 个函数的圈复杂度超过 10，仅供拆分评估 |
+| 测试 | 300 个用例通过，语句与分支综合覆盖率 46.1% |
+
+1. **已修复首批问题。** [健康卡](../scripts/futures_factor_health.py)在默认因子池为空时返回空表。[缓存扫描](../scripts/scan_cache_coverage.py)使用统一配置，按最早日期检查起点，删除了未执行的占位表达式。四条 F821 已清零。用 `python -m unittest tests.test_diagnostic_scripts` 复查。
+2. **再查异常和复杂函数。** 先核对取数失败是否被当成空数据。拆分[开盘执行](../jq_framework/backtest/execution.py)或[走步循环](../jq_framework/backtest/futures_walk_forward.py)前，固定输入并对比逐日输出和资源占用。
+3. **逐模块扩大检查。** 在改动涉及的模块补类型、文档和边界用例。整文件类型检查通过后再加入 mypy 清单，格式整理独立提交。

@@ -121,6 +121,8 @@ python scripts/futures_factor_health.py --help
 | [成交、费用与净值](docs/backtest.md) | [回测](jq_framework/backtest/) |
 | [仓位与保证金](docs/risk.md) | [风控](jq_framework/risk/) · [组合](jq_framework/portfolio/) |
 
+开发前按[代码质量指南](docs/code-quality.md)安装检查工具，提交前检查本次差异并运行相关测试。
+
 按[开发工作流](skills/jq-workflow/SKILL.md)核对分支、公开范围和验证结果。提交标题使用 `类型(模块): 简短说明`，例如 `feat(factors): 增加因子注册接口`。关键实现变化时同步更新设计文档。大批量运行前按[内存预算](skills/jq-workflow/SKILL.md#内存预算与动态调整)检查可用量。
 
 ## 数据源与许可
