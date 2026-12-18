@@ -59,7 +59,7 @@ flowchart LR
 | 单标的回测适配层 | `python -m pip install -e '.[backtrader]'` |
 | 使用 pytest | `python -m pip install -e '.[dev]'` |
 
-使用清单维护环境时，[requirements.txt](requirements.txt) 对应基础依赖、`data` 和 `backtrader` 三部分，[requirements-ml.txt](requirements-ml.txt) 仅补充 `ml`。清单不安装框架本身，也不包含 `dev`。
+使用清单维护环境时，[requirements.txt](requirements.txt) 对应基础依赖、`data` 和 `backtrader` 三部分，[requirements-ml.txt](requirements-ml.txt) 仅补充 `ml`。清单不安装框架本身，也不包含 `dev`。在新环境中使用清单时，先运行 `python -m pip install -r requirements.txt`，需要机器学习时再运行 `python -m pip install -r requirements-ml.txt`，最后从仓库根目录执行 `python -m pip install -e .`。
 
 ### 数据源附加依赖
 
