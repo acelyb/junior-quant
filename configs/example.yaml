@@ -1,12 +1,13 @@
 # ============================================================
 # jq_framework 示例配置（公开仓库）
 #
-# 这份配置只用 jq_framework 自带的示例因子/策略，保证 clone 下来
-# 不做任何修改就能跑通。要接自己的实现，复制一份改 module 路径即可。
+# 这份配置只用 jq_framework 自带的示例因子和策略。
+# 离线示例请运行 python -m jq_framework.examples.run_demo。
 #
 # 用法：
-#   cp configs/example.yaml configs/local.yaml
-#   然后改 configs/local.yaml（它优先于本文件被加载）
+#   cp -n configs/example.yaml configs/local.yaml
+#   export JQ_CONFIG=configs/local.yaml
+#   也可在支持的命令中显式传入 --config configs/local.yaml。
 # ============================================================
 
 # ===== 数据源 =====
