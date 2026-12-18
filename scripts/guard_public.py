@@ -23,11 +23,16 @@ import sys
 PUBLIC_DOCS = {
     "docs/README.md",
     "docs/backtest.md",
+    "docs/configuration.md",
     "docs/data.md",
+    "docs/data-contracts.md",
     "docs/extensions.md",
+    "docs/getting-started.md",
+    "docs/glossary.md",
     "docs/risk.md",
     "docs/scoring.md",
     "docs/signals.md",
+    "docs/troubleshooting.md",
 }
 
 BLOCKED_PATHS = [
