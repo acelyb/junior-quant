@@ -61,7 +61,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     # 2. 批量拉日线
     if verbose:
         print(f"拉取 {len(syms)} 只股票日线 ...")
-    # 键序确定性（2026-10-13，docs/quant_system/已知口径偏差.md §10）：set 迭代序依赖
+    # 键序确定性（2026-10-13）：set 迭代序依赖
     # PYTHONHASHSEED 逐进程随机，sorted 切断该随机源（static 引擎实测对符号序不敏感，
     # 见 /tmp 验证对 A==B；此修为防御性统一，与 fetcher.get_batch_daily 同步）。
     all_syms = sorted(set(syms + bench_syms))

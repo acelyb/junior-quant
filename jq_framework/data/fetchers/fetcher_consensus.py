@@ -2,7 +2,7 @@
 
 为什么:akshare 免费源(stock_profit_forecast_em/ths)只给"当前快照"(对未来年的最新预测,无历史
 发布时点),做不了横截面历史门1(无每种预测的发布时点)。tushare `pro.consensus()` 返回历史不同时点
-的一致预期,是唯一能做历史门1的形态(见 docs/数据拉取/data-fetchers.md)。
+的一致预期,是唯一能做历史门1的形态(接入依赖见 README.md)。
 
 落盘:data/cache_consensus/consensus_{symbol}.parquet，主键 date(发布会时点)。对齐资金流增量范式。
 

@@ -1,6 +1,6 @@
 """ml_model_store.py — ML 合成模型的持久化存取与生产因子装配（每日信号服务化，路线 b）。
 
-背景（docs/stock/A股_ML断层交接.md；2026-09-24 用户拍板"业界也是持久化模型吧"）：
+模型持久化背景（见 docs/signals.md）：
 config weighting=ml 后，walk_forward 每窗口现场训练 LightGBM，而 signals/daily_portfolio.py
 原本只走 static composite_score → 每日信号与回测断层。本模块把"训练好的模型 + 训练时冻结的
 特征契约"落盘为 artifact 目录，供每日信号加载：
@@ -22,7 +22,7 @@ train/serve 零偏斜的保证（三层）：
 基准跟随规则镜像 research/attribution.py L158：csi1000 同池（训练池=universe），
 其余对 config benchmark（csi300 宽基）——训练池与回测 all_syms 同构。
 
-扩展窗语义（docs/quant_system/已知口径偏差.md §7）：walk_forward 训练是"自 fetch 起点
+扩展窗语义（见 docs/signals.md）：walk_forward 训练是"自 fetch 起点
 累积"的扩展窗（fetch 起点 = bt.start − 1.6×252 日历日），训练器沿用同语义；
 2018 口径 A/B 的 fetch 起点 = 2016-11-24（config ml_serving.train_start 已钉住）。
 

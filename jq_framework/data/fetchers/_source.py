@@ -30,7 +30,7 @@ def _tushare_pro():
     tok = os.environ.get("TUSHARE_TOKEN") or ""
     if not tok:
         raise SystemExit(
-            "--source tushare / 一致预期需 TUSHARE_TOKEN 环境变量(或 --token)。见 docs/stock/tushare接入流程.md")
+            "--source tushare / 一致预期需 TUSHARE_TOKEN 环境变量(或 --token)。见 README.md 的数据源附加依赖")
     pro = ts.pro_api(tok)
     url = os.environ.get("TUSHARE_HTTP_URL")
     if url:
