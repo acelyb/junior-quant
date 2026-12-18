@@ -35,6 +35,6 @@ PY
 python -m jq_framework.signals.daily_portfolio --config configs/local.yaml --weighting static --read-only --as-of 2025-06-30 --data-start 2019-01-01
 ```
 
-- `--weighting` 可用 `static`、`ic`、`ml`。ML 需要与配置、因子清单和日期相符的已保存模型。`--as-of` 截断行情，历史回放还应让模型目录指向当时可用的版本，并核对当日成分。
+- `--weighting` 可用 `static`、`ic`、`ml`。此命令的 `ic` 和 `static` 都按配置做线性打分，不会现场估计 IC 权重。ML 需要与配置、因子清单和日期相符的已保存模型。`--as-of` 截断行情，历史回放还应让模型目录指向当时可用的版本，并核对当日成分。
 - 无持仓参数按新建仓计算。已有仓位用 `--holdings 000001,600519`，或传入 `--positions-json '{"000001":{"entry_price":10.0,"entry_date":"2025-06-03"}}'`。示例金额仅说明格式，成本缺失时检查 `cannot_compute`。
 - 核对 `as_of`、`factor_data_diag`、`new`、`kept`、`removed` 和 `position_status`。检查 `weights`、`executable_weights` 与 `tradability` 的差异。收盘预测给出目标，下一交易日实际成交还取决于开盘报价、限制及可用资金。
