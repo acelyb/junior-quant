@@ -12,7 +12,9 @@ python -c 'import sys, jq_framework; print(sys.executable, jq_framework.__file__
 python -m jq_framework.examples.run_demo
 ```
 
-合成示例可离线检查导入、因子和策略接口。若导入位置指向另一份检出，在当前环境运行 `python -m pip install -e .`。数据或 ML 依赖按需安装对应的 `data` 或 `ml` extra。
+合成示例可离线检查导入、因子和策略接口。若导入位置指向另一份检出，在当前环境运行 `python -m pip install -e .`。按[安装选项](../../README.md#安装选项)补齐受测模块的依赖。
+
+若示例通过但某个工具报 `ModuleNotFoundError`，先用 `python -m pip --version` 核对解释器环境，再检查对应的[数据源附加依赖](../../README.md#数据源附加依赖)。例如，公告下载使用 `requests`，可用 `python -m pip show requests` 确认安装位置。
 
 | 症状 | 优先核对 | 定向复现 |
 |---|---|---|
