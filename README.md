@@ -99,7 +99,7 @@ python scripts/futures_factor_health.py --help
 
 - [组合信号](scripts/futures_combination_signal.py) 将方向和预算换算为手数。使用示例时指定 `--strategy dual_ma_example`。
 - [流水线](scripts/futures_pipeline.py) 通过 `--stages` 选择数据预热、回测、健康卡和对账步骤，用 `--out-dir` 指定输出根目录。同一运行标签会复用子目录。
-- [因子健康卡](scripts/futures_factor_health.py) 用留一法、残差和尾部相关性检查各项贡献。先配置 `futures.factor_health.factors`，示例中该列表为空。三个工具中仅此命令支持 `--read-only`，它限制行情读取，仍会写入 `--out` 指定的 CSV。
+- [因子健康卡](scripts/futures_factor_health.py) 用留一法、残差和尾部相关性检查各项贡献。默认套件读取 `futures.factor_health.factors`。示例中列表为空，运行时会提示并退出，已有报告保持不变。有结果时，`--read-only` 只限制行情读写，仍需用 `--out` 指定新的 CSV 路径。
 
 ## 扩展接口
 

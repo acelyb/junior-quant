@@ -72,4 +72,8 @@ sequenceDiagram
 
 股票走步路径先应用风险乘数，再按 `上日净值 × (1 + 组合收益) × (1 − 当日费用率)` 更新净值。[closing_nav_stats](../jq_framework/backtest/performance.py) 要求组合与基准日期一致。它在首个收盘前加入初始资金 1 计算首日收益和回撤，按每年 252 个交易日换算年收益，超额取组合与基准年收益之差。夏普比率用日收益均值和样本波动率，扣除年化无风险利率假设。
 
+### 为什么没有生成健康卡
+
+[健康卡脚本](../scripts/futures_factor_health.py)的默认套件先读 `futures.factor_health.factors`。列表为空时跳过计算。单独指定 `--suite tsmom_ens` 时使用该套件自带的列表。运行后没有分窗归因结果时，也会返回空表。命令行收到空表就退出，既不创建 CSV，也不覆盖旧文件。检查本次结果时以终端输出的保存路径为准。
+
 **验证入口**　[开盘成交](../tests/test_stock_open.py) · [收益分段](../tests/test_execution.py) · [换窗](../tests/test_walk_forward_windows.py) · [清仓](../tests/test_walk_forward_liquidation.py) · [绩效](../tests/test_performance.py) · [期货换月](../tests/futures/test_rollover_pnl.py)
