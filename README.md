@@ -2,7 +2,7 @@
 
 用 Python 研究 A 股和期货。你可以给一组股票打分、用历史行情模拟交易，也可以把期货策略给出的多空方向换算成手数。
 
-[快速开始](#快速开始) · [文档索引与系统架构](docs/README.md) · [按任务查指南](#操作指南) · [扩展接口](#扩展接口) · [开发约定](AGENTS.md)
+[快速开始](#快速开始) · [第一次运行](docs/getting-started.md) · [文档索引与系统架构](docs/README.md) · [按任务查指南](#操作指南) · [扩展接口](#扩展接口) · [开发约定](AGENTS.md)
 
 ## 快速开始
 
@@ -20,6 +20,8 @@ python -m jq_framework.examples.run_demo
 以上命令适用于 Bash。已有检出和 Python 环境时，从仓库根目录执行最后两行即可。安装依赖可能需要联网，[示例](jq_framework/examples/run_demo.py)可以离线运行。
 
 **怎样判断成功？** 终端会列出 20 个模拟标的中得分最高的 5 个，再打印两条策略信号。末尾应出现 `direction 取值合法` 和 `target_pos 在 [0, 1]`。即使策略输出 `hold` 也属正常，表示当前没有新的交易指令。合成示例只验证框架能否运行，不能据此判断盈利能力。
+
+接下来可以[把目标名单从 5 只改到 3 只](docs/getting-started.md#3-只改一个条件)。看不懂输出时查[术语](docs/glossary.md)，遇到报错时查[排障表](docs/troubleshooting.md)。
 
 ## 框架设计
 
@@ -73,7 +75,7 @@ flowchart LR
 
 ## 配置
 
-从 [示例配置](configs/example.yaml) 开始。首次创建本地副本时，保留已有文件。
+先查[配置指南](docs/configuration.md)确认入口读取的字段。演示程序使用内置参数。使用 [示例配置](configs/example.yaml) 运行每日组合或走步回测时，注意日期层级和整数缓冲名额。首次创建本地副本时，保留已有文件。
 
 ```bash
 cp -n configs/example.yaml configs/local.yaml

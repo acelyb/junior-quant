@@ -6,6 +6,8 @@
 
 ## 配置如何生效
 
+先按[配置指南](configuration.md)确认当前入口读取的字段，再按[数据接口](data-contracts.md)核对输入。
+
 [加载器](../jq_framework/config/loader.py) 将“选哪个文件”和“解析内容”分成两步。`find_config` 返回路径，`load_config` 用 `yaml.safe_load` 读取一份配置。各候选文件按优先级查找，字段不会自动合并。
 
 1. 提供显式路径时优先使用。相对路径从仓库根目录解析，找不到就报错。
