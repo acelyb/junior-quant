@@ -62,6 +62,12 @@ gh api 'repos/{owner}/{repo}/pulls/123' \
 
 公开改动只包含通用框架接口、教学示例和能独立复现的操作。排除专有实现、策略配置、研究数据与结论，包括可能在注释、测试、帮助文字、路径、链接或提交说明中泄露的细节。示例使用仓库自带配置和合成数据。在仅含公开文件的检出中复查可用性。
 
+## 文档与示例检查
+
+- 修改入口时同步核对 [README](../../README.md)、[操作索引](../../AGENTS.md) 和相关技能的相对路径、标题锚点及命令参数。用 `--help` 核实各工具支持的选项，标明联网、缓存写入与报告覆盖行为。
+- 在仅含公开文件的检出中运行 `python -m jq_framework.examples.run_demo` 及受影响的合成示例。示例显式指定 [示例配置](../../configs/example.yaml)，写报告时使用新的输出路径。
+- 核对 [项目元数据](../../pyproject.toml) 的基础依赖和可选组，以及 [常规清单](../../requirements.txt) 与 [ML 清单](../../requirements-ml.txt)。检查直接导入、按需导入和文件格式需要的引擎，区分框架安装与脚本附加依赖。
+
 ## 提交
 
 1. 仅暂存本次改动的明确路径。用 `git diff --cached --name-status`、`git diff --cached` 和 `git diff --cached --check` 核对文件、内容与格式。运行 `python scripts/guard_public.py` 复查公开边界，发现问题先调整改动范围。
