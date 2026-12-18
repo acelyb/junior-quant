@@ -109,6 +109,8 @@ gh api 'repos/{owner}/{repo}/pulls/123' \
 
 ## 文档与示例检查
 
+在仓库根目录运行 `python -m unittest -v tests.test_public_docs`。检查文档索引、技能入口、相对路径、标题锚点、示例配置表与 YAML 的一致性和公开文档范围。失败时先查报错的文件与行号。示例命令、Mermaid 图和外部链接需另外验证。
+
 - 目录和文件使用英文名称。项目文档放在 `docs/`，新页面使用小写英文文件名，多个单词以连字符连接。更新[文档索引](../../docs/README.md)，逐页核对公开范围后同步维护[公开守卫](../../scripts/guard_public.py)允许的文档路径。
 - 修改入口时同步核对 [README](../../README.md)、[操作索引](../../AGENTS.md) 和相关技能的相对路径、标题锚点及命令参数。用 `--help` 核实各工具支持的选项，标明联网、缓存写入与报告覆盖行为。
 - 在仅含公开文件的检出中运行 `python -m jq_framework.examples.run_demo` 及受影响的合成示例。示例显式指定 [示例配置](../../configs/example.yaml)，写报告时使用新的输出路径。
