@@ -2,7 +2,7 @@
 
 用 Python 研究 A 股和期货。你可以给一组股票打分、用历史行情模拟交易，也可以把期货策略给出的多空方向换算成手数。
 
-[快速开始](#快速开始) · [系统架构](architecture/README.md) · [按任务查指南](#操作指南) · [扩展接口](#扩展接口) · [开发约定](AGENTS.md)
+[快速开始](#快速开始) · [文档索引与系统架构](docs/README.md) · [按任务查指南](#操作指南) · [扩展接口](#扩展接口) · [开发约定](AGENTS.md)
 
 ## 快速开始
 
@@ -32,7 +32,7 @@ flowchart LR
     S --> T["策略给出方向和目标仓位"]
 ```
 
-这两条路径可以独立运行。示例走到排名和信号就结束了。要计算实际持仓、费用和净值，还要让回测引擎按交易规则模拟成交。详见[整体数据流](architecture/README.md#数据怎样流动)和[模块调用图](architecture/README.md#模块如何调用)。
+这两条路径可以独立运行。示例走到排名和信号就结束了。要计算实际持仓、费用和净值，还要让回测引擎按交易规则模拟成交。详见[整体数据流](docs/README.md#数据怎样流动)和[模块调用图](docs/README.md#模块如何调用)。
 
 ## 操作指南
 
@@ -103,21 +103,21 @@ python scripts/futures_factor_health.py --help
 
 ### 写一个因子
 
-实现 [FactorBase](jq_framework/factors/base.py) 的 `calc`，只能使用截至计算日的数据。负向因子必须取负号，保持值越大排名越高。框架通过 `calc_cross_section` 在同一天比较这些值。[从 20 日涨幅开始](architecture/extensions.md#写一个因子)。
+实现 [FactorBase](jq_framework/factors/base.py) 的 `calc`，只能使用截至计算日的数据。负向因子必须取负号，保持值越大排名越高。框架通过 `calc_cross_section` 在同一天比较这些值。[从 20 日涨幅开始](docs/extensions.md#写一个因子)。
 
 ### 写一个策略
 
-实现 [StrategyBase](jq_framework/strategies/base.py) 的 `on_bar`，返回方向和目标仓位。调用方负责按日期截断行情。**不要保存跨 bar 状态**，分窗回测会重建策略实例。[用均线判断方向](architecture/extensions.md#写一个策略)，再用[已知价格自检](architecture/extensions.md#用一组已知价格检查结果)。
+实现 [StrategyBase](jq_framework/strategies/base.py) 的 `on_bar`，返回方向和目标仓位。调用方负责按日期截断行情。**不要保存跨 bar 状态**，分窗回测会重建策略实例。[用均线判断方向](docs/extensions.md#写一个策略)，再用[已知价格自检](docs/extensions.md#用一组已知价格检查结果)。
 
 ## 模块索引
 
 | 设计说明 | 源码 |
 |---|---|
-| [配置与数据](architecture/data.md) | [配置加载](jq_framework/config/) · [行情与缓存](jq_framework/data/fetchers/) |
-| [评分与方向](architecture/scoring.md) | [因子](jq_framework/factors/) · [策略](jq_framework/strategies/) |
-| [模型存取与每日信号](architecture/signals.md) | [信号](jq_framework/signals/) |
-| [成交、费用与净值](architecture/backtest.md) | [回测](jq_framework/backtest/) |
-| [仓位与保证金](architecture/risk.md) | [风控](jq_framework/risk/) · [组合](jq_framework/portfolio/) |
+| [配置与数据](docs/data.md) | [配置加载](jq_framework/config/) · [行情与缓存](jq_framework/data/fetchers/) |
+| [评分与方向](docs/scoring.md) | [因子](jq_framework/factors/) · [策略](jq_framework/strategies/) |
+| [模型存取与每日信号](docs/signals.md) | [信号](jq_framework/signals/) |
+| [成交、费用与净值](docs/backtest.md) | [回测](jq_framework/backtest/) |
+| [仓位与保证金](docs/risk.md) | [风控](jq_framework/risk/) · [组合](jq_framework/portfolio/) |
 
 按[开发工作流](skills/jq-workflow/SKILL.md)核对分支、公开范围和验证结果。提交标题使用 `类型(模块): 简短说明`，例如 `feat(factors): 增加因子注册接口`。关键实现变化时同步更新设计文档。大批量运行前按[内存预算](skills/jq-workflow/SKILL.md#内存预算与动态调整)检查可用量。
 

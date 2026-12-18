@@ -3,7 +3,7 @@
 
 背景（用户指令 2026-10-20）：取数缓存的例行刷新会回溯改写历史（qfq 前复权随除权重定
 基准 / 成分股修订 / 双源全量重拉），同一配置的历史读数随刷新漂移（五天内三次实证，
-见 docs/quant_system/已知口径偏差.md §8）。本层把"改写"变成"另存一份"：
+快照机制见 docs/data.md）。本层把"改写"变成"另存一份"：
 
 - freeze(): 硬链接整目录复制（cp -al）把缓存状态冻结为 data/snapshots/<id>/。
   全部缓存写入均经 fetcher._atomic_write_parquet（mkstemp 唯一临时名 + os.replace

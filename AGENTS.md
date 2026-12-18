@@ -2,7 +2,7 @@
 
 开始任务先读取 [工作范围与提交检查](skills/jq-workflow/SKILL.md)。在目标目录工作时，遵守该目录就近的项目说明。
 
-修改关键代码时，必须在同一任务中同步更新对应的设计文档和受影响的使用说明。按[模块索引](architecture/README.md#各模块负责什么)定位文档，交付前执行[文档同步检查](skills/jq-workflow/SKILL.md#关键代码与文档同步)。
+修改关键代码时，必须在同一任务中同步更新对应的设计文档和受影响的使用说明。按[模块索引](docs/README.md#各模块负责什么)定位文档，交付前执行[文档同步检查](skills/jq-workflow/SKILL.md#关键代码与文档同步)。
 
 编写、修改或审查 Python 代码时，遵守 [Google Python 编码与审查规范](skills/jq-workflow/SKILL.md#google-python-编码与审查规范)，包括脚本和测试。
 

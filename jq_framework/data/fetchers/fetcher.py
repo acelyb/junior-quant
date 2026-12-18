@@ -1416,7 +1416,7 @@ def get_batch_daily(symbols: list[str], start: str = "2020-01-01",
     _check_batch_coverage("日线", out, failures, cfg,
                           f"python scripts/prewarm_cache.py --daily --start {start} --adjust '{adjust}'",
                           exempt=skip_missing, progress=progress)
-    # 键序确定性（2026-10-08，docs/quant_system/已知口径偏差.md §10）：上方 as_completed
+    # 键序确定性（2026-10-08）：上方 as_completed
     # 按线程完成序回填 → out 的键序逐调用随机。下游 ML 训练（walk_forward._train_ml_model）
     # 的 sym_data/current/特征行序、截面均值 np.nanmean 的求和序全部继承该序 → 行序/浮点和序
     # 逐 run 不同 → LightGBM 早停在平坦验证曲线处翻转（同数据同 seed 出不同模型，

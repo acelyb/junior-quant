@@ -2,8 +2,7 @@
 """公开仓库的 pre-commit 守卫：阻止私有 alpha 进入公开历史。
 
 安装（在公开仓库根执行）：
-    cp scripts/guard_public.py .git/hooks/pre-commit
-    chmod +x .git/hooks/pre-commit
+    sh scripts/install_guard.sh
 
 拦截三类内容：
   1. 路径 —— 私有目录/文件（探针、实验、真实配置、研究文档）
@@ -20,9 +19,19 @@ import subprocess
 import sys
 
 # ===== 1. 禁止提交的路径（正则，相对仓库根）=====
+# 仅允许经过审核的框架文档。正文仍须通过内容检查。
+PUBLIC_DOCS = {
+    "docs/README.md",
+    "docs/backtest.md",
+    "docs/data.md",
+    "docs/extensions.md",
+    "docs/risk.md",
+    "docs/scoring.md",
+    "docs/signals.md",
+}
+
 BLOCKED_PATHS = [
     (r"^private/", "私有 submodule"),
-    (r"^docs/", "研究文档属于私有库"),
     (r"^config\.yaml$", "真实配置属于私有库"),
     (r"^research/.*\.csv$", "健康卡读数属于私有库"),
     (r"^scripts/futures_.*_probe\.py$", "研究探针属于私有库"),
@@ -72,10 +81,15 @@ ALLOW_CONTENT = {
 
 
 def _staged_files() -> list[str]:
+    """读取暂存路径，将重命名的目标作为新增文件检查。"""
     out = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"],
-        capture_output=True, text=True, check=True).stdout
-    return [f for f in out.splitlines() if f.strip()]
+        ["git", "diff", "--cached", "--no-renames", "--name-only",
+         "--diff-filter=ACMT", "-z"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    return [name.decode("utf-8", "surrogateescape")
+            for name in out.split(b"\0") if name]
 
 
 def _staged_diff_name_only(path: str) -> str:
@@ -88,13 +102,18 @@ def main() -> int:
     errors: list[str] = []
 
     # --- 路径检查 ---
-    for path in _staged_files():
+    paths = _staged_files()
+    for path in paths:
+        if not path.isascii():
+            errors.append(f"  [路径] {path}\n         目录和文件须使用英文名称")
+        if path.startswith("docs/") and path not in PUBLIC_DOCS:
+            errors.append(f"  [路径] {path}\n         未审核的文档路径")
         for pat, why in BLOCKED_PATHS:
             if re.search(pat, path):
                 errors.append(f"  [路径] {path}\n         {why}")
 
     # --- 内容检查 ---
-    for path in _staged_files():
+    for path in paths:
         if path in ALLOW_CONTENT or not path.endswith((".py", ".md", ".yaml", ".yml")):
             continue
         content = _staged_diff_name_only(path)
