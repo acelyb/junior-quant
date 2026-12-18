@@ -1,12 +1,11 @@
-"""M5 特征工程派生层（计划§八 M5，2026-10-27 预登记）。
+"""构造训练和预测共用的派生特征。
 
 非线性特征源：交互特征（现有因子截面两两乘积，机制先验手选对）+ 市场状态变量
 （逐采样日截面级状态特征）。单一实现源，训练侧（walk_forward._build_train_xy）与
 预测侧（factors.composite_ml._build_feature_matrix）共用同一函数——两侧口径分叉=
 训练/预测特征不一致泄漏，故必须同函数。
 
-缺省（ml_cfg.feature_engineering 缺省/空）= 两侧行为逐字不变（零派生）。此性质由
-reg4 字节回归门（对 reg3 参照）+ 冒烟断言（scripts/m5_feat_smoke.py）双证。
+未配置时不派生新列，离线示例见 scripts/m5_feat_smoke.py。
 
 设计要点：
 - 交互特征在"截面已标准化"的因子值上做乘积（calc_cross_section 输出已是 rank/zscore
@@ -21,7 +20,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-# 手选交互对（机制先验，非扫描产物——扫描=多重检验，预登记纪律）
+# 交互特征按预先指定的列对计算。
 DEFAULT_INTERACTIONS: list[tuple[str, str]] = [
     ("momentum", "vol_dryup"),    # 趋势的量能确认：缩量上行=真趋势
     ("reversal", "vol_dryup"),    # 低位缩量=抛压枯竭，反弹确认

@@ -122,12 +122,7 @@ class VolParityCappedTest(unittest.TestCase):
 
 
 class CappedShareSemanticsTest(unittest.TestCase):
-    """份额口径回归守护（2026-10-15 第六步修正）。
-
-    原实现把 cap 当绝对权重上限：budget=1.0 时与份额口径等价（上述测试因此
-    全绿未暴露），但生产 budget=max_leverage=1.5 > 5×0.25 时容量不可行——
-    迭代停在中途，类别份额既未封住、结果依赖迭代次数（实测黑色 29%→23%）。
-    修正后 cap 约束类别份额，任意 budget 下都必须封住。
+    """验证类别上限按总预算的比例计算，不受预算尺度影响。
     """
 
     def _shares(self, w: dict[str, float]) -> dict[str, float]:
@@ -138,7 +133,7 @@ class CappedShareSemanticsTest(unittest.TestCase):
         return {c: s / tot for c, s in out.items()}
 
     def test_budget_150_holds_share_cap(self):
-        """生产 budget=1.5：所有类别份额 ≤ cap（原缺陷场景）。"""
+        """改变总预算后，各类别份额仍应满足上限。"""
         raw = {v: 1.0 for v in ALL_VARS}
         w = _vol_parity_capped_weights(raw, _VOL, 1.5, min_vol=0.05, cap=0.25)
         shares = self._shares(w)

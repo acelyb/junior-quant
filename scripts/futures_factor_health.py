@@ -1,31 +1,9 @@
-"""futures_factor_health.py — 期货时序因子个体体检表 + 治理决策（evaluate 型，非 predict 型）。
+"""分窗报告期货因子的样本外表现、贡献和尾部风险。
 
-定位（docs §8.9 / plan 第 3 层）：
-  治理对象 = **因子个体**（tsmom / carry / reversal），与因子集无关。
-  新增因子 = 跑本脚本出一张健康卡，走同一条既有流水线，**不用全量重训**——
-  正面消解"补因子白做"（ML 预测 w(t) 系在因子集上，加因子要重训）。
+用测试段逐因子净值计算收益、夏普和正贡献窗口占比。移除单个因子时
+保持其余因子权重不变。残差和尾部相关性仅供诊断，不参与决策。
 
-方法（逐因子、样本外）：
-  1. 复用组合引擎 `run_futures_portfolio --attribution --train/--test/--step` 分窗，
-     取每测试段逐因子虚拟 NAV（TSMOM-only/Carry-only/Reversal-only）。
-  2. 对每个因子，统计每窗口：年化、夏普、超额；并算**窗口稳定性**——
-     各测试段夏普符号一致率 + 全窗 IC 方向一致（正贡献窗口占比）。
-  3. 治理规则（阈值驱动，非黑箱）：
-       keep    样本外夏普>0 且 正贡献窗口占比≥2/3 且 单跑非灾难
-       drop    样本外夏普≤0 或 符号翻转（正贡献窗口占比<1/3）或 单跑灾难(穿仓)
-       reweight 其余 → 按样本外 IR/夏普幅度软调权重（低频、可解释、不系于因子集）
-  4. "看穿因子马甲"诊断列（设计.md §10.3，2026-10-26；不改 decision）：
-       残差检验   候选日收益对锚（tsmom）逐窗回归取残差，残差单独复利成策略——
-                  残差夏普>0 = 锚之外有真东西；≤0 = 只是锚的影子
-       尾部相关   候选最差 5% 日里锚同跌占比 − 无条件基线（lift）——
-                  正 = 极端日共崩、负 = 极端日对冲（不用 Copula，简化版够用）
-
-  产物：因子健康卡 CSV（research/futures_factor_health.csv）+ stdout 治理决策。
-
-用法:
-  python scripts/futures_factor_health.py --config config.yaml
-  python scripts/futures_factor_health.py --train-days 504 --test-days 126 --step-days 126
-  python scripts/futures_factor_health.py --suite tsmom_ens   # 第四步参数曲面：20/60/250 单点+集成 四卡
+使用 --out 指定新的 CSV 路径。未配置策略和因子时请先检查输入配置。
 """
 from __future__ import annotations
 
@@ -55,7 +33,7 @@ def _factor_pool(cfg: dict) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return (tuple(fh.get("factors") or ()),
             tuple(fh.get("extra_carriers") or ()))
 
-# ===== 套件（--suite，强化计划第四步引入）=====
+# 按套件选择检查范围。
 # governance（默认）：因子全集治理卡——triple_factor 容器三腿 + 单因子载体，
 #   行为与本改动前逐字一致（治理卡零回归）。
 # tsmom_ens：lookback 参数曲面套件——tsmom_20/60/250 三单点 + 集成点，同一
@@ -79,9 +57,7 @@ def _window_lift(f_attr: list[dict], key: str) -> tuple[float, float] | None:
     return total, sr
 
 
-# ===== "看穿因子马甲"检查（设计.md §10.3，2026-10-26 落地）=====
-# 锚因子：残差回归与尾部相关的参照系。governance 套件 = tsmom（唯一生产 alpha）；
-# tsmom_ens 套件 = tsmom_250（短回看点是否只是 250 的影子——第四步邻域证据的补强面）。
+# 按套件选择残差回归和尾部相关性分析的参照因子。
 _TAIL_Q = 0.05  # 尾部相关：最差 5% 交易日
 
 
@@ -156,8 +132,7 @@ def tail_check(series_map: dict, fac: str, ref: str, q: float = _TAIL_Q) -> dict
     """尾部相关——回答"暴跌那天它跟谁一起崩"。
 
     普通相关只描述平时；极端日的共崩/对冲行为它看不见（2007 量化地震模式）。
-    做法（设计.md §10.3 简化版，不用 Copula——约 2000 天数据复杂方法会把噪声
-    当规律）：挑候选因子最差 q 分位交易日，数这些天里锚因子收益也为负的占比
+    取候选因子收益最差的 q 分位交易日，计算参照因子在这些日期的负收益占比
     （tail_cond_neg），与锚无条件负收益占比（tail_uncond_neg）对比：
       lift = cond − uncond 明显为正 = 极端日共崩；明显为负 = 极端日帮忙对冲。
     返回 {tail_cond_neg, tail_uncond_neg, tail_lift}；样本不足 → None。
@@ -445,10 +420,9 @@ def health_card(cfg: dict, train_days: int, test_days: int, step_days: int,
         row["decision"] = decision
         row["reason"] = f"L1O:" + reason + f"｜单跑参考:{row['single_decision']}"
 
-    # 5) "看穿因子马甲"检查（设计.md §10.3，锚=tsmom/tsmom_250）：
+    # 比较残差收益和尾部相关性。
     #    残差年化/夏普/β + 最差 5% 日条件负占比。锚自身与样本不足者置 NaN。
-    #    纯诊断列，不改 decision——马甲识别供用户综合裁决（如 xsmom L1O keep
-    #    而残差不赚钱 = "对冲价值非独立 alpha"的又一佐证）。
+    # 诊断列不参与决策。
     ref = _ref_factor(series_map)
     for row in rows:
         if ref is None or row["factor"] == ref:

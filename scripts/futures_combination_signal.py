@@ -7,7 +7,7 @@ daily_portfolio.py 可执行清单，期货线补这一等价物）。与回测�
   - 风控：FuturesRiskManager.apply（杠杆/单品种保证金/保证金预算，与回测一致）
   - 头寸：pos_size 换手数/名义/保证金（portfolio/futures_sizing，回测与信号共用）
 
-**出口关系（强化计划第三步写清，防双出口混淆）**：
+两个入口的分工如下。
   - `signals/daily_runner.py` = 每日信号**正式出口**（逐品种方向 + 口径标注 +
     carry 覆盖 fail-loud，股票与期货共用）；
   - 本脚本 = **组合级执行清单出口**，纯下游——方向/标注全部取自 run_daily 记录，
@@ -67,7 +67,7 @@ def _concentration_lines(w_scaled: dict[str, float]) -> list[str]:
 
 
 def load_config(path: str | None = None, market: str | None = None) -> dict:
-    """加载配置。path=None 时走发现链（private/configs → configs → config.yaml）。"""
+    """加载指定配置，未指定路径时使用框架的配置查找顺序。"""
     from jq_framework.config.loader import load_config as _framework_load
     return _framework_load(path, market)
 
@@ -99,7 +99,7 @@ def _factor_weights(records: list[dict], strat_name: str) -> dict[str, float]:
         # 记录 market = 策略 type（"cta" 表示期货线），strategy 名对齐组合策略
         if not _is_futures_rec(r) or r["direction"] not in ("long", "short"):
             continue
-        # 只用与组合策略同名的记录（默认 tsmom_cta——2026-10-15 裁定 C 后生产白名单）
+        # 仅处理目标策略对应的信号。
         if r["strategy"] != strat_name:
             continue
         var = _futures_variety(r["symbol"])

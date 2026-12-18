@@ -47,8 +47,7 @@ def _load_config() -> dict:
     """加载 config.yaml 中的 data 段。
 
     环境变量覆盖：若 QUANT_CACHE_DIR 非空，覆盖 data.cache_dir（不影响其他字段）。
-    用于把长历史（2010+）数据集隔离到独立目录（如 data/cache_long），不污染 data/cache
-    （回归门保护对象），以及 compare_ml --snapshot 钉住快照目录。无环境变量=行为逐字不变。
+    可用于隔离不同日期范围的缓存，或将读取目录固定为指定快照。
     QUANT_STRICT_CACHE=1 → strict_cache=True（严格 cache-only：命中即读、未命中 fail-loud
     报错，绝不拉网绝不写；钉住快照运行用，见 data/fetchers/snapshot.py）。
     """
@@ -182,14 +181,8 @@ _REVISION_FILE = ".revisions.json"
 # 判定采用**白名单**（默认拒绝）：只有数据层自身（data/fetchers/）与显式声明需要原始价
 # 的校验脚本（verifications/）可以写原始键，其余一律拒绝。
 #
-# 为什么是白名单而不是"拦截已知生产模块"（2026-10-29 首版教训）：黑名单只列了 backtest/
-# factors/signals/research/train_ml_daily，而 scripts/ 下几十个脚本不在其中——一条放在
-# scripts/ 下的测试探针真的把 data/cache/stock_000089__2015-01-01.parquet 覆盖成了空表
-# （2838 行 → 0 行，已从快照恢复）。护栏的价值在于"没想到的调用者"也能被挡住，黑名单
-# 天然做不到这一点。
-#
-# 判定用 __file__ 路径而非模块名：脚本直接运行时 __name__ 是 "__main__"，模块名匹配
-# 不到（train_ml_daily 就是这么跑的）。路径判定对 import 与直接执行两种方式都成立。
+# 仅允许指定目录下的调用者写入原始行情，防止新脚本意外覆盖对照数据。
+# 直接运行脚本时模块名为 __main__，因此按栈帧中的 __file__ 判断来源。
 # 无 __file__ 的栈帧（交互式 exec/REPL）按允许处理——那是人工操作，不是自动化链路。
 _RAW_WRITE_ALLOW_PATHS = ("/data/fetchers/", "/verifications/")
 
@@ -279,9 +272,7 @@ def _anchor_fresh(cache_dir: str, key: str, cfg: dict) -> bool:
 
     新浪源在除权后的数天窗口内会返回"历史段旧锚 + 新行新锚"的内部不一致序列，
     增量路径的 10 日重叠校验只比对重叠区（旧锚两侧一致），结构性看不见增量段
-    内部的锚切换 → 拼接后接缝日留下 ≈ 一次分红幅度的人为收益缺口（2026-10-23
-    实证：跨簇收益对比扫描定位 1,274 份带缝文件，2018 生产簇 46 份；工具
-    scripts/diag_qfq_seams.py，治愈 scripts/heal_qfq_seams.py）。对策：距上次
+    内部的锚切换，拼接后可能产生虚假收益。距上次
     全量重拉超过 data.reanchor_days（默认 7 天）则放弃增量、强制全量重锚——
     任何漏网接缝的存活期上界 = 一个重锚周期。标记仅在全量路径完成时记录
     （增量合并不记——增量恰是风险操作）。标记缺失=按陈旧处理：存量文件首次
@@ -1085,10 +1076,7 @@ def list_cached_symbols(start: str = "2016-11-24", adjust: str = "qfq",
                         cache_dir: str | None = None) -> list[str]:
     """枚举**已有日线缓存**的全部标的（只读磁盘目录，不拉网、不写盘）。
 
-    用途（2026-10-30，M6 逐日动态训练池）：训练池不再是某个指数的静态成分股，而是"当日
-    符合市值/流动性条件的全市场标的"。全市场标的清单因此不能来自指数接口，只能来自
-    "缓存里到底有哪些股票"——这也正是严格 cache-only 模式下唯一可靠的口径（指数接口
-    返回的是当前成分，与历史快照口径不同）。
+    按本地日线缓存枚举动态池候选，避免用今天的指数成分代替历史快照。
 
     start/adjust 决定读哪个缓存键（必须与训练实际使用的键一致，见 serving_train_start）。
     返回按代码排序（§10 确定性），无缓存返回空列表。
@@ -1416,12 +1404,7 @@ def get_batch_daily(symbols: list[str], start: str = "2020-01-01",
     _check_batch_coverage("日线", out, failures, cfg,
                           f"python scripts/prewarm_cache.py --daily --start {start} --adjust '{adjust}'",
                           exempt=skip_missing, progress=progress)
-    # 键序确定性（2026-10-08）：上方 as_completed
-    # 按线程完成序回填 → out 的键序逐调用随机。下游 ML 训练（walk_forward._train_ml_model）
-    # 的 sym_data/current/特征行序、截面均值 np.nanmean 的求和序全部继承该序 → 行序/浮点和序
-    # 逐 run 不同 → LightGBM 早停在平坦验证曲线处翻转（同数据同 seed 出不同模型，
-    # 实测同口径跨 run 超额摆 17pp）。返回按输入 symbols 序重排，切断该随机源；
-    # 修复后 (数据, seed) → 确定模型。注意：修复本身也会换一次数值路径（相对历史 run）。
+    # 按输入顺序返回，避免线程完成顺序改变下游样本行序和浮点累积结果。
     return {sym: out[sym] for sym in symbols}
 
 

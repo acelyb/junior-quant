@@ -57,7 +57,7 @@ _CARRY_CLASSES = {"CarryStrategy", "TsmomCarryStrategy", "TripleFactorStrategy"}
 
 
 def load_config(path: str | None = None, market: str | None = None) -> dict:
-    """加载配置。path=None 时走发现链（private/configs → configs → config.yaml）。"""
+    """加载指定配置，未指定路径时使用框架的配置查找顺序。"""
     from jq_framework.config.loader import load_config as _framework_load
     return _framework_load(path, market)
 
@@ -207,10 +207,7 @@ def extreme_day_mask(roi: pd.Series, quantile: float = 0.99, window: int = 504,
     """极端日标注（中短线 Phase 0a）：|roi| 超该品种过去 window 日（t-1 及以前）
     |roi| 的 quantile 分位 → True。纯函数。
 
-    数据可用性结论（2026-10-15 查证）：futures_rules_latest.parquet 仅
-    [variety, margin_ratio, multiplier]，**无涨跌停字段** → 用因果收益分位代理。
-    代理是停板/大跳空的保守上界：凡涨跌停或跳空日必被标，另含普通大波动日——
-    作敏感性口径偏保守（多剔）而非偏乐观。
+    行情规则表不含涨跌停字段，使用历史绝对收益的分位数标记异常波动。
     因果性：阈值 shift(1).rolling → 当日极端不抬高自身门槛；热身期有效观测
     < min_obs（约半年）不标注（宁漏勿猜，晚上市品种前段不参与统计）。
     """
@@ -317,12 +314,7 @@ def _vol_parity_capped_weights(raw_dirs: dict[str, float], vols: dict[str, float
     与 decorr_vol_parity（§11.1 被否）的区别：cap 是产业知识硬约束，不做收益
     协方差统计估计，无白化噪声腿反噬。cap 初值 0.25（5 类均分才 20%）。
 
-    **份额口径（2026-10-15 第六步修正）**：cap 约束类别占总预算的份额，对任意
-    budget 良定义（容量 = 类数×cap ≥ 100% 恒可行）。原实现把 cap 当**绝对权重**
-    上限——budget=1.0 时两口径等价（单测因此未暴露），但生产 budget=
-    max_leverage=1.5 > 5×0.25 时容量不可行，迭代停在中途：类别份额既未封住、
-    结果依赖迭代次数。该缺陷版本曾被绩效口径评审否决；正确口径应为危机子样本
-    的尾部指标，而非全样本夏普。
+    cap 限制类别占总预算的比例。按绝对权重限制时，预算变化会导致上限失真。
 
     旁路可选：默认 weight_method 仍 vol_parity，默认绩效零回归。
     """
@@ -475,7 +467,7 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
                 cur.set_active_var(var)
             # carry 注入必须无条件（含空序列）：策略实例跨品种共享，跳过注入会让
             # 无源品种的 carry 腿保留上一品种注入的序列——吃到邻序品种的展期信号，
-            # 且结果依赖 futures.symbols 顺序（第三步证据包实测 0.8pp 年化差）。
+            # 且结果依赖品种遍历顺序。
             # 空帧注入后 CarryStrategy.on_bar 判 empty → hold，与"无源=腿分 0"语义
             # 一致；无列空帧（异常兜底形态）不切片原样注入。
             if need_carry and var in carry_map:
@@ -745,10 +737,7 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
                 print(f"[WARN] 期货品种 {var} 主连获取失败，跳过: {str(e)[:80]}", flush=True)
                 df = None
             contract_source[var] = "X0"
-            # M3：新浪 X0 无换月标记（未 back-adjust），合约切换 ~2% 跳空逐字计入生产 P&L，
-            # built 反而剔除、X0 裸奔。新浪源不提供换月标记，用 built 自建连续（read_only=True
-            # 读缓存为主，命中即用）的 is_roll 换月日对齐到 X0 交易日近似换月掩码。
-            # 缓存未命中/异常 → 该品种换月剔除缺失（保险，不掉链子，不中断主流程）。
+            # 原始连续行情缺少换月标记，按交易日对齐自建序列的标记作为近似。
             if df is not None and not df.empty:
                 try:
                     b = build_contract_series(var, read_only=True)
@@ -955,7 +944,7 @@ def output_paths(out_dir: Path, strategy: str) -> dict[str, Path]:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=None)
-    parser.add_argument("--strategy", default="tsmom_cta")  # 生产口径（2026-10-15 裁定 C：carry 下线）
+    parser.add_argument("--strategy", default="tsmom_cta")
     parser.add_argument("--contract", default=None,
                         help="主连口径 X0/built；默认读 config futures.contract（缺省 X0）")
     parser.add_argument("--rebalance-days", type=int, default=None,

@@ -1,23 +1,17 @@
-"""prewarm_cache.py — 数据预热入口（修复计划 Phase 11.2）。
+"""按配置预热行情及相关缓存。
 
-所有 StrictCacheMiss（"只读模式缓存缺失"）报错的统一修复落点：
-跑一遍本脚本补齐缓存，再重跑原训练/回测命令即可通过。
+使用示例（需要数据源访问权限，会写入缓存）：
 
-用法：
-  python scripts/prewarm_cache.py                          # 全类型（按 config 发现链）
-  python scripts/prewarm_cache.py --daily --index          # 只预热指定类型
-  python scripts/prewarm_cache.py --config private/configs/config.yaml \
-      --start 2016-11-24 --end 2026-11-26
-  python scripts/prewarm_cache.py --minute --limit 50      # 分钟源限流敏感，可分批
-  python scripts/prewarm_cache.py --minute --minute-freq 5 --minute-adjust qfq
-                                                           # 分钟键含 freq/adjust，须与消费端一致
+    python scripts/prewarm_cache.py --config configs/example.yaml --daily
+    python scripts/prewarm_cache.py --config configs/example.yaml --minute
+
+分钟缓存的频率和复权方式须与读取端一致，可用 --limit 限制数量。
 
 类型：--daily --minute --index --fundamental --industry --constituents --futures
 覆盖 universe ∪ benchmark（config multifactor 段）∪ 期货品种（config futures 段）。
 
-注意：--start 必须与生产训练/回测使用的缓存键 start 一致（键含 start），
-默认取 config multifactor.ml_serving.train_start（serving 口径），否则预热的键与生产用的键不同。
-幂等：已有新鲜缓存走 TTL 快路径直接跳过，可 cron 每日盘后跑。
+缓存键包含起点。预热前用 --start 指定与训练或回测一致的日期。
+未指定时优先读取 multifactor.ml_serving.train_start，缺失则使用脚本默认值。
 失败清单落盘 reports/prewarm_failures_<时间戳>.txt；有失败退出码 1。
 """
 from __future__ import annotations

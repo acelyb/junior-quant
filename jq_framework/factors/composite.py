@@ -155,8 +155,7 @@ def _neutralize_size(score: pd.Series, size_cs: pd.Series) -> pd.Series:
 
     score = α + β·size + ε，返回 ε。保留 size 与其他因子的协同信息（非线性/交叉项不被
     线性回归剥离），只滤掉 score 里可被 size 单变量线性解释的倾斜成分。每调仓日截面做一次，
-    无未来函数。对应 Barra 风格中性的轻量替代（无组合优化器时的统计手段，见
-    [[scoring-universe-leak-fix]] 同次诊断的 size 暴露讨论）。
+    只使用该调仓日的可见数据。
 
     退化保护：截面 <10 只、size 全 NaN/常数、score 空 → 原 score 返回（no-op）。
     """

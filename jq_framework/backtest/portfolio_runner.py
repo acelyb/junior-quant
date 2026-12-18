@@ -31,7 +31,7 @@ from jq_framework.backtest.execution import execution_returns, vol_relative_weig
 
 
 def load_config(path: str | None = None, market: str | None = None) -> dict:
-    """加载配置。path=None 时走发现链（private/configs → configs → config.yaml）。"""
+    """加载指定配置，未指定路径时使用框架的配置查找顺序。"""
     from jq_framework.config.loader import load_config as _framework_load
     return _framework_load(path, market)
 
@@ -61,9 +61,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     # 2. 批量拉日线
     if verbose:
         print(f"拉取 {len(syms)} 只股票日线 ...")
-    # 键序确定性（2026-10-13）：set 迭代序依赖
-    # PYTHONHASHSEED 逐进程随机，sorted 切断该随机源（static 引擎实测对符号序不敏感，
-    # 见 /tmp 验证对 A==B；此修为防御性统一，与 fetcher.get_batch_daily 同步）。
+    # 固定输入顺序，避免不同进程的集合遍历顺序影响样本排列。
     all_syms = sorted(set(syms + bench_syms))
     price_dfs = get_batch_daily(all_syms, start=bt["start"], progress=verbose)
 
@@ -157,7 +155,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     vol_backfilled = 0   # 放量过滤兜底补回数（诊断）
     os_filtered = 0      # 开盘强度执行层过滤净剔除数（诊断，第二日内因子）
     os_backfilled = 0    # 开盘强度过滤兜底补回数（诊断）
-    amp_filtered = 0     # 振幅执行层过滤净剔除数（诊断，第三日内因子，IC=-0.108 显著为负）
+    amp_filtered = 0  # 振幅过滤净剔除数
     amp_backfilled = 0   # 振幅过滤兜底补回数（诊断）
 
     # 预构建基准日收益（等权）
@@ -273,9 +271,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
         if (retry_when_empty and not holdings) or rebalance_due(i, last_signal_session, rebalance_days):
             current = {s: df[df["date"] <= date] for s, df in valid.items()
                        if (df["date"] <= date).any()}
-            # 打分域口径（2026-09-24 审计#11，与 walk_forward 同修）：valid 含 benchmark
-            # 成分股（为算基准收益），但选股打分域恒为 universe——不过滤时 universe 与
-            # benchmark 不相交的池（csi500/csi1000 + csi300 基准）会选出池外大盘股。
+            # 基准成分仅用于计算收益，打分前将范围限制到选股池。
             current = {s: d for s, d in current.items() if s in set(syms)}
             score = composite_score(current, factors, combine_cfg=combine_cfg)
             score = score.dropna()

@@ -2,7 +2,7 @@
 
 不同数据源的覆盖深度 / 权限门槛 / 频率不同：
   - 资金流：efinance 免费浅史（最近~120日） vs tushare 深史（2018+，需 token/积分）
-  - 一致预期：tushare consensus（历史发布会时点）门槛高；akshare 只给当前快照（探针实测半能）
+  - 一致预期：tushare consensus（历史发布会时点）门槛高，akshare 只给当前快照
 未来新数据类（北向/两融/龙虎榜/财报）往这里加 registry 项即可，落盘契约复用 canonical schema。
 
 用法（在各类 fetcher 内）：
@@ -30,7 +30,9 @@ def _tushare_pro():
     tok = os.environ.get("TUSHARE_TOKEN") or ""
     if not tok:
         raise SystemExit(
-            "--source tushare / 一致预期需 TUSHARE_TOKEN 环境变量(或 --token)。见 README.md 的数据源附加依赖")
+            "--source tushare / 一致预期需 TUSHARE_TOKEN 环境变量(或 --token)。"
+            "见 README.md 的数据源附加依赖"
+        )
     pro = ts.pro_api(tok)
     url = os.environ.get("TUSHARE_HTTP_URL")
     if url:
@@ -44,8 +46,8 @@ def _tushare_pro():
 _DATA_SOURCES: dict[str, list[str]] = {
     "fundflow":   ["tushare", "efinance"],   # tushare 深史优先，efinance 浅史兜底
     "consensus":  ["tushare"],               # 历史发布会时点一致预期仅 tushare
-    "margin":     ["akshare"],               # 两融逐日（akshare 深史实测可用，见探针）
-    "lhb":        ["akshare"],               # 龙虎榜（akshare 实测 2018 通过但截面稀疏）
+    "margin":     ["akshare"],               # 两融逐日数据
+    "lhb":        ["akshare"],               # 龙虎榜数据
 }
 
 

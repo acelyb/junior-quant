@@ -23,7 +23,7 @@ from jq_framework.strategies.adapter import BacktraderAdapter
 
 
 def load_config(path: str | None = None, market: str | None = None) -> dict:
-    """加载配置。path=None 时走发现链（private/configs → configs → config.yaml）。"""
+    """加载指定配置，未指定路径时使用框架的配置查找顺序。"""
     from jq_framework.config.loader import load_config as _framework_load
     return _framework_load(path, market)
 

@@ -11,10 +11,8 @@
 "保证金口径=约束+不计息"：组合保证金占用 ≤ 可用资金，超限整体等比缩仓）。闲置现金
 不计息（不影响 nav 增益），保证金占用只通过缩仓→少赚间接影响 nav。
 
-第 5 步回撤降杠杆（DD 协议，强化计划第五步）：vol-target 管波动幅度、杠杆/保证金管
-瞬时暴露，唯独没有管"连续亏损序列"的防线。DD 协议补这条：净值自高水位回撤超
-dd_entry → 全权重 × dd_scale，回补至 dd_exit 才恢复（滞回）。默认 enabled=false
-（no-op，零回归），A/B 证据见 scripts/futures_dd_evidence.py。
+回撤控制默认关闭。启用后，在回撤超过 dd_entry 时按 dd_scale 缩放权重，
+回撤恢复到 dd_exit 后才解除限制。
 """
 from __future__ import annotations
 
@@ -54,12 +52,12 @@ class FuturesRiskManager:
         self.window = int(vt_cfg.get("window", 60))
         self.w_max = float(vt_cfg.get("w_max", 1.0))
         self.w_min = float(vt_cfg.get("w_min", 0.20))
-        # 波动估计输入：actual=实际缩放后 NAV（生产默认）；gross=未经过
+        # 波动估计输入：actual 使用缩放后的净值，gross 使用未经
         # vol-target 的原始目标权重收益（仅用于同快照 A/B）。
         self.vol_nav_source = str(vt_cfg.get("nav_source", "actual"))
         if self.vol_nav_source not in ("actual", "gross"):
             raise ValueError("vol_target.nav_source 须为 actual/gross")
-        # 回撤降杠杆（DD 协议，强化计划第五步；enabled=false → no-op 零回归）：
+        # 回撤控制关闭时不改变杠杆。
         # 组合净值自高水位回撤超过阈值 → 全权重按档缩放；回补至回撤 < dd_exit
         # 才恢复。两种形态（mode）：
         #   single（默认）单档滞回：回撤 > dd_entry → × dd_scale；[dd_exit, dd_entry]

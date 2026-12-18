@@ -1,33 +1,8 @@
-"""ml_model_store.py — ML 合成模型的持久化存取与生产因子装配（每日信号服务化，路线 b）。
+"""保存模型及其特征契约，供每日信号加载。
 
-模型持久化背景（见 docs/signals.md）：
-config weighting=ml 后，walk_forward 每窗口现场训练 LightGBM，而 signals/daily_portfolio.py
-原本只走 static composite_score → 每日信号与回测断层。本模块把"训练好的模型 + 训练时冻结的
-特征契约"落盘为 artifact 目录，供每日信号加载：
-
-  {models_dir}/ml_h{horizon}_{data_end:%Y%m%d}/
-      model.txt    LightGBM 模型文本（booster.save_model，截到 best_iteration）
-      meta.json    训练契约：horizon/feature_names/factor_specs/训练窗/universe/diag
-
-train/serve 零偏斜的保证（三层）：
-  1. 训练器（private/experiments/train_ml_daily.py）直接复用 walk_forward._train_ml_model +
-     _build_series_caches，不重写任何特征工程/训练逻辑；
-  2. 服务侧 build_production_factors 逐字镜像 walk_forward.py L666-722 的因子装配
-     （load_factor → ml.augmented_factors 展开 → industry_neutral → 基本面注入），
-     calc_cross_section 产生的特征与训练时同口径；
-  3. 加载时强校验（fail-loud SystemExit）：因子装配契约与当前 config 逐字一致
-     （防"换因子集后旧模型静默打分"）+ 新鲜度（距 data_end 超过 max_age_days 个交易日
-     即拒出信号，防长假/停跑后拿陈旧模型当当天信号）。
-
-基准跟随规则镜像 research/attribution.py L158：csi1000 同池（训练池=universe），
-其余对 config benchmark（csi300 宽基）——训练池与回测 all_syms 同构。
-
-扩展窗语义（见 docs/signals.md）：walk_forward 训练是"自 fetch 起点
-累积"的扩展窗（fetch 起点 = bt.start − 1.6×252 日历日），训练器沿用同语义；
-2018 口径 A/B 的 fetch 起点 = 2016-11-24（config ml_serving.train_start 已钉住）。
-
-注意：因子装配段与 walk_forward.py L666-722 是**受控复制**（回测热路径不引本模块，
-避免改动在跑基线的代码）；两侧任何因子装配改动必须同步。
+模型文件和元数据共同记录训练截止日、输入列序、股票池及训练诊断。
+加载时检查因子规格与数据新鲜度。修改装配流程时同步核对回测和预测
+两端的输入顺序、缺失处理及时间边界。详见 docs/signals.md。
 """
 from __future__ import annotations
 
@@ -56,8 +31,7 @@ def _fail(msg: str):
 def resolve_serving_universe(cfg: dict) -> str:
     """服务 universe：ml_serving.universe 显式优先，缺省回退 multifactor.universe。
 
-    config 的 multifactor.universe 当前是 csi_all（回测宽池/场景覆盖用），生产每日信号
-    口径是 csi1000——ml_serving.universe 必须显式钉住，防 config 漂移静默换信号池。
+    服务配置显式指定股票池时优先使用该值，缺省回退到通用股票池。
     """
     ms = cfg.get("multifactor", {}).get("ml_serving", {}) or {}
     return ms.get("universe") or cfg["multifactor"]["universe"]
@@ -69,12 +43,7 @@ def serving_train_start(cfg: dict) -> str:
     ml_serving.train_start 显式钉住；缺省镜像 walk_forward 的扩展窗公式
     （bt.start − 1.6×train_days 日历日）。
 
-    为何信号侧也必须用这个起点（2026-10-29 修）：get_batch_daily 的缓存键是
-    stock_{sym}_{adjust}_{start} 逐字拼接，起点不同即不同缓存文件。原实现信号侧
-    不传 start（默认 2020-01-01）→ 读 qfq_2020-01-01 缓存，训练/回测读
-    qfq_2016-11-24 缓存，两者锚一致但刷新节奏独立：信号侧停在 2026-10-09 而
-    生产键已到 2026-10-28，信号凭空陈旧 13 个交易日且无任何告警。起点统一后
-    两侧共用同一份文件，刷新一次即同时生效。
+    缓存键包含起点。即使标的与复权方式相同，起点不同也会读到独立刷新的文件。
     """
     mf = cfg.get("multifactor", {}) or {}
     ms = mf.get("ml_serving", {}) or {}
@@ -144,15 +113,9 @@ def _canonical(specs: list[dict]) -> list[str]:
 def _injection_degraded(what: str, err, cfg: dict, read_only: bool,
                         diag: dict | None, prewarm_flag: str, detail: str = "",
                         accept_hint: str | None = None):
-    """P1-12：注入失败/覆盖不足的统一出口——绝不静默。
+    """报告因子数据注入失败或覆盖不足，避免填充缺失后静默打分。
 
-    生产路径（read_only=False）fail-loud：基本面/行业数据缺失时特征列会被
-    均值/0 填充，模型照常出分但已退化成纯价量模型，日报表面正常（实测
-    value_ep 全 0 仍出分）。退出命令 = prewarm 对应缓存后重跑（C 类出口）；
-    源确实无数据（新股无财报等）可显式调低 data.min_fundamental_coverage
-    （0=接受降级，D 类出口），降级仍留痕。
-    read_only（审计/回放）路径降级+WARN+diag 标注：回测侧同款吞异常，两边
-    同退化才可比；单边 fail 会把合法审计变成死路。
+    常规模式下提示补齐对应缓存。只读回放保留警告和诊断记录。
     """
     hint = accept_hint or ("源确实无数据时显式调低 data.min_fundamental_coverage"
                            "（0=接受降级，留痕）")
@@ -174,7 +137,7 @@ def _injection_degraded(what: str, err, cfg: dict, read_only: bool,
 def build_production_factors(cfg: dict, syms: list[str] | None = None,
                              verbose: bool = False, read_only: bool = False,
                              diag: dict | None = None) -> list[tuple]:
-    """生产因子装配（镜像 walk_forward.py L666-722，train/serve 零偏斜的核心）。
+    """按回测时的装配顺序构建信号因子。
 
     load_factor → aug 展开（weighting=ml 且配置时）→ 行业中性化 → 基本面注入。
     行业/基本面注入与 weighting 无关（回测两分支同装配）——daily_portfolio 的 static
@@ -425,14 +388,7 @@ def load_model_artifact(cfg: dict, available_dates=None,
                 _fail(f"ML 模型陈旧：距训练数据末（{meta['data_end']}）已 {stale} 个交易日，"
                       f"超过红线 {max_age}（ml_serving.max_age_days）。"
                       f"先重训 private/experiments/train_ml_daily.py 再出信号——fail-loud 防拿旧模型当新信号。")
-            # 契约校验 3：行情不得落后于模型（反向陈旧，2026-10-29 修）。
-            # 上面的 stale 判的是"模型比行情旧"，但行情比模型旧时 stale 恒为 0——旧缓存
-            # 会让报告显示"距训练末 0 个交易日"这种看似最健康的状态，实际在用两周前的
-            # 价格打分（当日实况：信号侧读 qfq_2020-01-01 陈旧键，行情停在 10-09 而模型
-            # 训到 10-28）。行情末日本应 ≥ 训练末日（训练窗口的末日本身就取自行情），
-            # 落后只能说明缓存没刷新。用日历日兜底：无交易日历可数，阈值取 7 天
-            # （覆盖周末+单日停跑，而不至于把长假后的首次运行误杀——假期内模型也不会
-            # 重训，data_end 同步停在节前）。
+            # 另查行情是否滞后于模型。只计算模型年龄无法识别行情过旧的情况。
             lag_days = (data_end - dates[-1]).days
             max_lag = int(ms.get("max_price_lag_days", 7))
             if lag_days > max_lag:

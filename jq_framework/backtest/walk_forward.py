@@ -94,7 +94,7 @@ def _ic_worker(args):
 
 
 def load_config(path: str | None = None, market: str | None = None) -> dict:
-    """加载配置。path=None 时走发现链（private/configs → configs → config.yaml）。"""
+    """加载指定配置，未指定路径时使用框架的配置查找顺序。"""
     from jq_framework.config.loader import load_config as _framework_load
     return _framework_load(path, market)
 
@@ -168,14 +168,10 @@ def _set_ic_train_dfs(train_dfs):
 
 
 def _resolve_layers(mf: dict, universe: str) -> tuple[bool, dict | None]:
-    """簇B时序分层解析（[[system-architecture-problems-and-roadmap]] 问题②：
-    单一半衰期把所有信号挤进一条 reb42 管线，短窗 alpha 被持有 42 天磨成本）。
+    """按层解析选股数量、换手缓冲和调仓间隔。
 
-    multifactor.layers.enabled 缺省/false → (False, None)，run_walk_forward 走 legacy 单层
-    路径逐字不变（零回归）。True → (True, {layer_name: {top_n, buffer, rebalance_days}})。
-    每层先继承 layers.base 再被各自层覆盖；buffer/rebalance 依 universe 走分池覆盖
-    （buffer_by_universe/rebalance_by_universe），与本文件 select 段 L683-702 同构。
-    权重聚合（用户已定 A 分层子组合）：w_s = Σ_layers δ(l,s)×(1/n_layers)/N_l，见测试段分层分支。
+    关闭分层时返回 (False, None)。启用时每层先继承基础配置，
+    再应用层内设置和分池覆盖。各层等权，层内按目标数量均分。
     """
     lc = mf.get("layers", {}) or {}
     if not lc.get("enabled", False):
@@ -216,12 +212,9 @@ def _resolve_layers(mf: dict, universe: str) -> tuple[bool, dict | None]:
 
 def _feature_select(X: np.ndarray, y: np.ndarray, feature_names: list[str],
                     sel_cfg: dict) -> tuple[list[str], dict]:
-    """训练段内特征选择（业界 GKX/QLib 范式：变量选择为复杂度控制必要项）。
+    """在每个训练窗口内按重要性和特征冗余度筛选输入列。
 
-    双门筛选对齐 [[align-sota-ml-roadmap]]：
-      1. OOF importance：5 折时序 OOF 训练 LGBM，取 gain 重要性均值，杀低于 top-N 阈值/或
-         importance<最小绝对阈值的特征（冗余/弱信号特征会稀释模型，[[gate4-csi-all-revival-rejected]]
-         ml_plus7 -8.38pp 已证加同族冗余=负增量）。
+    1. 按时序分折拟合，汇总各折的增益重要性，按数量和绝对阈值筛选。
       2. 正交残差：对幸存特征做 Gram-Schmidt 正交化（按 importance 降序），后一特征对前者
          回归残差的方差比例 < min_resid_var 则判近冗余剔除（与 twolevel 族内正交同一思想）。
       3. 保留集合/数量由 sel_cfg 控制：max_features 硬上限（默认全保），manual 标志仅记录不保护。
@@ -334,7 +327,7 @@ def _build_series_caches(valid: dict, factors: list) -> dict:
 
 
 def _apply_hard_gate(current: dict, date, cfg: dict) -> dict:
-    """漏斗第1层：硬安全/流动性门（[[funnel-top10-rewrite]]）。
+    """在评分前按流动性、停牌时间和上市时间筛选标的。
 
     在打分前把"不能买/不值得买"的票剔出选股宇宙（current），使打分排名不被垃圾股污染、
     select_portfolio 天然跳过。config: multifactor.hard_gate（默认关→零回归）。
@@ -386,7 +379,7 @@ def _apply_hard_gate(current: dict, date, cfg: dict) -> dict:
 
 
 class _SeedEnsemble:
-    """多种子集成预测器（P1-2 生产多种子集成，2026-10-21）。
+    """对使用不同随机种子训练的模型取预测均值。
 
     同一特征矩阵/标签/验证切分下逐种子训练的 LightGBM 列表，预测取成员均值。
     duck-type 兼容全部既有消费面：composite_ml.composite_score_ml 的 model.predict(X)、
@@ -408,16 +401,14 @@ class _SeedEnsemble:
 
 def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=None,
                     pool_selector=None, *, label_end_days=None):
-    """训练段特征/标签矩阵构建（P1-3 抽取，2026-10-21：ML 与 ridge 两训练档共用唯一实现）。
+    """为树模型和岭回归构造同一份训练样本。
 
-    自 _train_ml_model 原样语句迁移（含注释），语句零改动——ML 路径字节级不变由钉住
-    复现 run（参照读数 +10.1308…%，compare_ml --snapshot）复核。返回
-    (X, y, feature_names, row_day_idx, empty_diag)；empty_diag 非 None 表示样本不足，
-    调用方须退化为空仓窗口（同迁移前语义）。
+    返回特征矩阵、标签、特征名、采样日序号和空窗诊断。
+    样本不足时返回诊断信息，调用方据此处理空仓窗口。
     """
     feature_names = [f.name for f, _ in factors]
     freq = int(ml_cfg.get("freq", 5))
-    # M5 特征工程开关（缺省 None=关闭，现行路径逐字不变；见 factors/feature_engineering.py）
+    # 特征工程缺省关闭，训练与预测共用相同的变换。
     from jq_framework.factors.feature_engineering import add_interactions, parse_fe_cfg, state_values, STATE_FEATURES
     fe_cfg = parse_fe_cfg(ml_cfg)
     fe_cfg = fe_cfg if (fe_cfg["interactions"] or fe_cfg["state"]) else None
@@ -460,13 +451,8 @@ def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
                 current[sym] = d.iloc[:pos + 1]
         if len(current) < 10:
             continue
-        # ---- M6 逐日动态训练池（2026-10-30 预登记）：按当日可观测市值/流动性筛选训练样本。
-        # 关键：池过滤必须在**截面打分之前**应用——calc_cross_section 在传入集合内做 rank
-        # 标准化，先截池再打分意味着特征标定基准 = 训练池本身。这是 M6 的设计语义（训练域
-        # 下沉），不是副作用；预登记第七节(b) 已登记该口径。
-        # 缺省 pool_selector=None → 整块跳过，现行路径逐字不变（回归门钉证）。
-        # 注意退化集：当日无任何新鲜市值时选择器返回**基线训练域**（选股池成分股），
-        # 不是当日全部候选——早于市值数据起点的窗口因此按基线口径训练，而非全市场。
+        # 先筛选当日训练池，再在池内做截面排名。没有可用市值时，
+        # 选择器回退到基础训练池，避免意外纳入全部候选。
         if pool_selector is not None:
             _pooled = pool_selector(date, current.keys())
             if _pooled is not None:
@@ -480,14 +466,12 @@ def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
             cs = factor.calc_cross_section(current, series_cache=sc)
             cs_list.append((factor.name, cs))
         # 当日各因子截面均值（NaN 填充用）——与预测侧 _build_feature_matrix 逐字对齐：
-        # 预测侧按"当日截面列均值"填 NaN，训练侧必须同口径，否则训练/预测 NaN 填充不一致
-        # （[[ml-redundancy-tolerance-vs-linear]] 任务#3：原代码用跨所有训练行的全局列均值，
-        # 与预测侧当日截面均值口径分叉，稀疏因子在 train/test 填充值系统性偏移）。
+        # 与预测端一致，按当日截面列均值填充缺失值，避免混入其他日期。
         cs_col_means = []
         for _, cs in cs_list:
             m = float(np.nanmean(cs.values)) if not cs.empty else 0.0
             cs_col_means.append(0.0 if not np.isfinite(m) else m)
-        # ---- M5 市场状态变量（计划§八 M5，2026-10-27 预登记）：当日截面级状态特征，
+        # 当日截面级状态特征，
         # 日内恒定（同采样日所有行同值）、跨日变化（树学"状态×个股特征"条件效应）。
         # 缺省 feature_engineering.state=false 时为零开销跳过（现行路径逐字不变）。----
         fe_state = fe_cfg["state"] if fe_cfg is not None else False
@@ -524,17 +508,13 @@ def _build_train_xy(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     col_means = np.nanmean(X, axis=0)
     col_means = np.where(np.isnan(col_means), 0.0, col_means)
     X = np.where(np.isnan(X), col_means, X)
-    # ---- M5 交互特征（计划§八 M5）：行级乘积在 NaN 填充后追加（两臂都是填充值，
-    # 与预测侧派生时机/口径逐字一致）。缺省关闭=零派生，X/feature_names 原样。----
+    # 与预测端一致，在填充缺失值后计算交互项。
     if fe_cfg is not None and fe_cfg["interactions"]:
         X, feature_names = add_interactions(X, feature_names)
     # 标签 NaN 行剔除
     valid_mask = ~np.isnan(y)
     X, y = X[valid_mask], y[valid_mask]
-    # ---- M4 标签工程（计划§八 M4，2026-10-26 预登记）：label_transform 逐采样日截面变换
-    # 训练标签。缺省 "raw"=原始未来收益，零改动；仅动标签，特征/预测侧不变——预测输出
-    # 的是排序分，截面秩不变性使变换标签可直接对接。按 row_day_idx 分组做当日截面变换
-    # （未来收益的截面比较只应在同日样本间进行）。----
+    # 仅在同一采样日内变换标签，避免混合不同日期的收益分布。
     lt = str(ml_cfg.get("label_transform", "raw")).lower()
     if lt in ("rank", "winsor"):
         rdi_arr = np.asarray(row_day_idx)
@@ -566,20 +546,11 @@ def _ml_base_params(ml_cfg: dict, seed: int) -> dict:
         "colsample_bytree": float(ml_cfg.get("colsample_bytree", 0.8)),
         "verbose": -1,
         "seed": seed,
-        # 确定性训练（2026-10-08）：实测同配置同数据同基准的两次 ML run 超额相差 17pp
-        # （gate4_voldry 干净重跑 +5.44% vs reb_sweep ml_reb10 -11.81%），批内各场景
-        # best_iter 也各自漂（209/174/234）——模型确实逐 run 在变。根因未定死：隔离
-        # 玩具测试里 det=False 也能复现，故不全是 LightGBM 线程浮点序，另一嫌疑是管线
-        # 层次序噪声（get_batch_daily 线程池完成序→字典序→特征/行序）。此处按最佳实践
-        # 加固 deterministic+force_col_wise（消除 LightGBM 侧），残余方差由种子复跑
-        # {reb10,reb21,reb42}×3种子 实测裁决。注意：开启后模型数值路径与历史 run 不同
-        # （等效换一次 seed 抽签），历史结论按各自 run 日志留档。
-        # ml_cfg.deterministic=false 可关回旧行为。
+        # 固定训练方式可降低并行计算顺序对早停的影响。
+        # 复跑时还需对齐样本行序、种子和训练参数。
         "deterministic": bool(ml_cfg.get("deterministic", True)),
         "force_col_wise": bool(ml_cfg.get("force_col_wise", True)),
-        # 线程数：默认-1=用满物理核。compare_ml 场景级多进程并行时若不约束，N 进程各开满核
-        # → 28×N 线程在 28 核上抢（context-switch 雪崩）。单进程跑留 -1 最快；多进程并行设每进程
-        # 配额（如 4）让总线程≈核数。ml_cfg.num_threads 可配；不配走 LightGBM 默认（行为不变）。
+        # 多进程调用时应显式限制各进程的线程数，避免争用同一批 CPU。
         "num_threads": int(ml_cfg.get("num_threads", -1)),
     }
 
@@ -601,11 +572,8 @@ def _ml_seeds(ml_cfg: dict) -> list[int]:
 
 def _train_ml_model_cv(X, y, feature_names, row_day_idx, horizon,
                        ml_cfg, cv_cfg, sel_diag=None, label_end_days=None):
-    """M1 早停/超参 CV 化（计划§八 M1，2026-10-23 预登记）：扩窗式时序分块 CV 在小网格
-    上选超参与等效轮数，替换"单片噪声验证集早停"——正则化强度不再由窗口末段 20% 单片
-    验证集的噪声决定（病灶1：收缩旋钮被噪声拧）。
+    """用扩窗式时序交叉验证选择超参数和训练轮数。
 
-    机制（与预登记逐字对应）：
     - 采样日（row_day_idx 唯一值）切 n_folds+1 个顺序块；fold k 训练=前 k 块、验证=
       第 k+1 块；训练/验证间隔沿用现行 horizon 日 gap 语义（rdi ≤ 验证块最早日−horizon，
       防标签窗口重叠泄漏）。
@@ -623,7 +591,7 @@ def _train_ml_model_cv(X, y, feature_names, row_day_idx, horizon,
                                   ml_cfg.get("early_stopping_rounds", 20)))
     cv_seed = int(cv_cfg.get("seed", 42))
     grid = cv_cfg.get("grid") or [
-        {"learning_rate": 0.05, "max_depth": 3, "num_leaves": 8},    # 生产默认（锚点）
+        {"learning_rate": 0.05, "max_depth": 3, "num_leaves": 8},  # 默认网格中的参考组
         {"learning_rate": 0.03, "max_depth": 3, "num_leaves": 8},
         {"learning_rate": 0.05, "max_depth": 5, "num_leaves": 16},
         {"learning_rate": 0.03, "max_depth": 5, "num_leaves": 16},
@@ -755,10 +723,7 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
             X = X[:, keep_mask]
             feature_names = [fn for fn, m in zip(feature_names, keep_mask) if m]
 
-    # ---- M1 早停/超参 CV 化（计划§八 M1，2026-10-23 预登记）：cv_select 启用时替换
-    # "单片末段验证集早停"——扩窗式时序分块 CV 选超参与等效轮数。缺省不进本分支，
-    # 现行路径逐字不变（run 级证明=字节回归门：gate4_e5_wq4 --force --tag reg1 对
-    # rev1 同名 json 除 meta.tag 外逐字段相等）。----
+    # 开启 cv_select 时以扩窗交叉验证选择参数和轮数。
     cv_cfg = ml_cfg.get("cv_select") or {}
     if cv_cfg.get("enabled"):
         rdi_arr = np.asarray(row_day_idx) if row_day_idx is not None else np.array([])
@@ -774,7 +739,7 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     # 按采样日切分（非按行切）+ 训练/验证间留 horizon 个交易日的 gap：
     # 标签是未来 horizon 日收益，训练集末尾样本的标签覆盖 [t, t+horizon]，
     # 若验证集紧接训练集（无 gap），验证集特征时刻 t' 落在训练标签窗口内 → 标签信息泄漏 +
-    # 时序自相关致早停乐观偏倚（[[ml-redundancy-tolerance-vs-linear]] 任务#2）。
+    # 时序相关性还可能使早停评估偏乐观。
     # row_day_idx 是每行的采样日序号 i（range(0,len-horizon,freq) 的 i），单调非降。
     X_tr, y_tr, val_set = X, y, None
     if len(X) > 100 and row_day_idx:
@@ -803,9 +768,7 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     params = _ml_base_params(ml_cfg, seeds[0])
     n_estimators = int(ml_cfg.get("n_estimators", 300))
     early_rounds = int(ml_cfg.get("early_stopping_rounds", 20))
-    # 仅用于拆分实验：用末段验证集选择 best_iter 后，再用完整训练窗口重拟合。
-    # 默认关闭，保持生产路径逐字不变；该开关不能把验证标签带入训练，只能扩大最终
-    # 拟合样本到 X/y，best_iter 仍来自时间隔离的验证集。
+    # 先用隔离的验证集选轮数，再按开关决定是否用完整训练窗口重拟合。
     refit_full_sample = bool(ml_cfg.get("refit_full_sample", False))
 
     train_set = lgb.Dataset(X_tr, label=y_tr, feature_name=feature_names)
@@ -817,17 +780,13 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
         fit_kwargs["valid_sets"] = [val_dataset]
         callbacks.append(lgb.early_stopping(early_rounds, verbose=False))
 
-    # ---- M3 超参抖动集成（计划§八 M3，2026-10-26 预登记）：hp_ensemble 启用时把集成
-    # 维度从"种子×N"扩展为"超参组×N_hp × 种子×N_seed"，每组沿用现行单片验证集早停取
-    # best_iter（M1 的 CV 已裁，不引入），再定长训练；预测侧 _SeedEnsemble 成员均值
-    # 天然覆盖。缺省不进本分支，现行路径逐字不变（纪律同 cv_select：先字节回归门）。
-    # 位置在单种子早退之前——hp 集成对任意种子数（含单种子）生效。----
+    # 先处理超参数组与随机种子的组合，单种子也可以启用。
     hp_cfg = ml_cfg.get("hp_ensemble") or {}
     min_best_iter = int(ml_cfg.get("min_best_iter", 1))
     if hp_cfg.get("enabled"):
         hp_groups = hp_cfg.get("groups") or [
-            {},  # 组 A = 生产默认（不覆盖任何超参）
-            {"learning_rate": 0.03, "max_depth": 5, "num_leaves": 16},  # 组 B = 大容量（M1 的 CV 高频选择）
+            {},  # 沿用基础参数
+            {"learning_rate": 0.03, "max_depth": 5, "num_leaves": 16},  # 调整树结构
         ]
         return _train_ml_model_hp(X, y, feature_names, X_tr, y_tr, val_set,
                                   seeds, params, n_estimators, early_rounds,
@@ -860,8 +819,7 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
                     "refit_full_sample": bool(refit_full_sample)}
         else:
             # 无验证集（样本不足留 gap 或样本过小）：不早停、用满 n_estimators 轮，best_iteration=0。
-            # 这是 [[ml-best-iter-degradation-blindspot]] 的盲区之二——看起来"没退化"，实则可能
-            # 过拟合且未早停。diag 记录 has_val_set=False 供统计区分，不改变模型决策（仍返回模型）。
+            # 诊断记录区分无验证集与验证后退化，便于解释实际训练轮数。
             diag = {"status": "ok", "best_iter": 0, "n_estimators": n_estimators,
                     "has_val_set": False, "n_train": len(X_tr), "n_val": 0,
                     "refit_full_sample": False}
@@ -873,8 +831,6 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
     # 退化语义：单种子退化→整窗空仓；集成退化→剔除该种子成员（一次坏抽签不该连坐全部
     # 成员），全部成员退化才空仓（与单种子规则对齐）。每成员独立重建 Dataset/callbacks
     # （early_stopping 回调带跨训练状态，复用实例会泄漏停止轮）。
-    # （M3：min_best_iter 解析与 hp 分支已上提至单种子早退前，语义零改动。）
-    # （M3：min_best_iter 解析已上提至 hp 分支前，语义零改动。）
     models, kept_seeds, best_iter_by_seed, dropped_by_seed = [], [], {}, {}
     full_set = (lgb.Dataset(X, label=y, feature_name=feature_names)
                 if refit_full_sample and val_set is not None else None)
@@ -922,16 +878,11 @@ def _train_ml_model(train_price_dfs, factors, horizon, ml_cfg, series_caches=Non
 def _train_ml_model_hp(X, y, feature_names, X_tr, y_tr, val_set,
                        seeds, params, n_estimators, early_rounds,
                        min_best_iter, hp_groups, ml_cfg, sel_diag=None):
-    """M3 超参抖动集成训练器（计划§八 M3，2026-10-26 预登记）。
+    """分别训练各超参数组与随机种子的组合。
 
-    集成维度 = 超参组 × 种子（组 A 生产默认 + 组 B 大容量 × seeds [42,7,2026] = 6 成员，
-    预测取均值）。每组沿用与现行多种子路径逐字相同的单片验证集早停（M1 的 CV 化已裁，
-    不引入）；退化语义与 P1-2 对齐：单成员退化剔除不连坐，组内全部种子退化则剔整组，
-    全组退化才空仓。实现上复用 _train_ml_model 已构造的 X_tr/y_tr/val_set/params——
-    切分与基础超参与现行路径同源，组差异仅为 groups 里的覆盖字段。
-
-    归因设计（M1 终裁输入）：对照观察项=组间 best_iter 与逐窗成员构成，供判读
-    "近期增益来自大容量还是集成平滑"。
+    各组沿用相同的样本切分，通过验证集早停确定轮数。预测时对保留成员
+    取均值。组内成员全部退化则排除该组，所有组退化时返回空模型。
+    诊断信息保留各组的最佳轮数与成员构成。
     """
     import lightgbm as lgb
 
@@ -1143,11 +1094,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         require_point_in_time=bool(provenance_cfg.get("require_point_in_time", False)),
     )
 
-    # ML/ridge 宽训练池隔离：weighting∈{ml,ridge} 且配置 ml_train_universe 时，训练从更广的
-    # 可投资池取样本（如 csi300∪500∪1000≈1800 只），但选股仍在 universe（csi1000）内——
-    # 回答"宽训练池是否让可投资选股更好"。linear 路径（static/ic）永不进此分支，逐字不变。
-    # ridge 档同进此分支（P1-3）：参照档特征矩阵须与 ML 档完全同源（同池同特征）。
-    # select_syms = 选股集合（恒为 universe 成分股）；ml_train_pool 仅训练读，不进选股/风控/执行。
+    # ML 和岭回归可扩大训练样本范围，选股和执行仍限定在选股池内。
     select_syms = set(syms)
     ml_train_pool = None
     if weighting in ("ml", "ridge") and wf_cfg.get("ml_train_universe"):
@@ -1163,10 +1110,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             if verbose:
                 print(f"[ML 宽训练池] 额外训练池 {pool_universes} → 新增 {len(ml_train_pool - select_syms)} 只（选股仍限 {universe}）")
 
-    # ---- M6 逐日动态训练池（计划§八 M6，2026-10-30 预登记）----
-    # 与上面的 ml_train_universe 不同：那个是**静态**指数成分并集，这个是**逐采样日**按
-    # 当日可观测市值/流动性重算的标的集合（见 factors/dynamic_pool.py）。二者可叠加，
-    # 但 M6 场景只用动态池。缺省（无 ml_dynamic_pool 块或 enabled=false）= 现行路径逐字不变。
+    # 动态训练池按日筛选样本，不改变选股范围。
     # 标的清单取"缓存里已有的全部日线标的"——严格 cache-only 下这是唯一可靠的全市场口径，
     # 指数接口返回的是当前成分，与 2018 年的历史截面不一致。
     pool_cfg = (wf_cfg.get("ml_dynamic_pool") or {})
@@ -1187,12 +1131,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             print(f"[M6 动态训练池] 候选全市场 {len(pool_universe_syms)} 只，逐日筛选 "
                   f"top_n={pool_cfg.get('top_n')}（选股仍限 {universe}）")
 
-    # ---- M7 扩充可投资域（计划§八 M7，2026-11-02 预登记）----
-    # 与上面两个都不同：M6 只换训练域、选股仍限 universe；ml_train_universe 是静态并集。
-    # M7 把**选股域、训练域、基准**三处统一到逐日构造的
-    #     U(K, t) = csi1000 在册成员(t) ∪ 过门槛的市值最小 K 只非成员(t)
-    # 命题：把可投资域本身向下扩到更小市值，在这份扩充了的面板上训练并选股，是否更好。
-    # 缺省（无 universe_expansion 块或 enabled=false）= 现行路径逐字不变。
+    # 扩充模式下，训练、选股和基准共用逐日标的集合。
+    # 集合包括原成分股与满足门槛的市值最小的 K 只非成员。
     # 候选标的同样取"缓存里已有的全部日线标的"：严格 cache-only 下这是唯一可靠的全市场
     # 口径，指数接口返回的是当前成分，与历史截面不一致。
     exp_cfg = wf_cfg.get("universe_expansion") or {}
@@ -1223,11 +1163,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
 
     if verbose:
         print(f"拉取 {len(set(syms + bench_syms))} 只股票日线 ...")
-    # 2026-10-12 修复（§10 残余泄漏，哈希探针实证）：set→list 迭代序对字符串符号依赖
-    # PYTHONHASHSEED（逐进程随机）→ all_syms 顺序逐进程不同 → get_batch_daily 的键序
-    # 修复只保证"按输入序返回"而输入序本身随机 → sym_data/feat_rows/X 行序逐进程不同
-    # → LightGBM 浮点梯度累积序变 → 平坦验证曲线处早停翻转（X md5 窗窗不等的根因）。
-    # sorted() 固定行序；与历史 run 数值路径不可比（等效换一次抽签，同此前两次修复）。
+    # 固定集合合并后的行序，避免哈希顺序改变浮点累积和早停结果。
     all_syms = sorted(set(syms + bench_syms))
     if ml_train_pool:
         all_syms = sorted(set(all_syms) | ml_train_pool)  # 宽池只加载进 valid 供 ML 训练读
@@ -1273,14 +1209,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     factors = [(load_factor(spec), spec.get("weight", 1.0))
                for spec in mf["factors"].values()]
 
-    # ML/ridge 增强特征注入（业界范式：算子库生成海量特征喂 ML，Qlib Alpha158 路径1）：
-    # 仅 weighting∈{ml,ridge} 且显式配置 augmented_factors 时，额外挂载注入源（如 alpha158 的
-    # 158 个算子特征）进训练特征池。不写进生产 multifactor.factors（避免污染 weighting=static
-    # 线性路径——静态下注入源会白算/非预期影响合成），故走 walk_forward.ml 层 opt-in 注入。
-    # ridge 档同进（P1-3）：参照档特征池须与 ML 档完全同源。
-    # 注入源 spec 复用 load_factor 契约（module/class/params），augmented_factors 为 spec dict
-    # （key=特征名基，每个展开为对应实例），或 [module] 简写（用默认 params 全 158 特征）。
-    # 手动标志仅记录不保护：注入特征与生产 factors 一视同仁进统一筛选。
+    # 仅在显式配置时向 ML 和岭回归注入额外特征，保持静态合成的输入不变。
+    # 注入项与基础因子共同参与筛选。
     ml_cfg = wf_cfg.get("ml", {}) or {}
     aug = ml_cfg.get("augmented_factors") or {}
     if weighting in ("ml", "ridge") and aug:
@@ -1428,8 +1358,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             print(f"  OOS 起点: 配置 {oos_start} → 实际首窗测试段 {windows[0][1][0]:%Y-%m-%d}")
 
     top_n = mf["select"]["top_n"]
-    # 换手缓冲：优先取分池覆盖（buffer_by_universe[当前universe]，A/B 结论 csi500→8/csi1000→16，
-    # 见 [[turnover-buffer-buf8-breakeven]]），否则回退全局 turnover_buffer。默认未配=旧行为零回归。
+    # 分池缓冲优先于全局设置，均未指定时使用零名额。
     _buf_override = mf["select"].get("buffer_by_universe") or {}
     buffer = _buf_override.get(universe, mf["select"].get("turnover_buffer", 0))
     if verbose:
@@ -1438,9 +1367,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     min_ic_abs = wf_cfg.get("min_ic_abs", 0.01)
     ic_freq = wf_cfg.get("ic_freq", 5)
     clamp = (wf_cfg.get("ic_clamp_floor", 0.25), wf_cfg.get("ic_clamp_cap", 1.5))
-    # 调仓频率：优先取分池覆盖（rebalance_by_universe[当前universe]，A/B 结论 csi500→21/csi1000→42，
-    # 见 [[rebalance-frequency-csi1000-breakthrough]]/[[rebalance-frequency-cross-pool-csi500]]），
-    # 否则回退全局 rebalance_days。默认未配=旧行为零回归。
+    # 分池调仓间隔优先于全局设置。
     _rebal_override = mf["select"].get("rebalance_by_universe") or {}
     rebalance_days = rebalance_interval(mf["select"], universe)
     # 严格调仓研究按上一次有效信号计时，默认空仓后当晚重试。
@@ -1475,9 +1402,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         if verbose:
             print(f"[{weighting.upper()}] 全历史训练序列缓存预算完成（{len(ml_train_caches)} 因子, 跨窗口复用）")
 
-    # ---- M6：构造逐日池选择器（缺省 disabled → None，_build_train_xy 走现行路径）----
-    # 市值/流动性数据一次性预算后跨窗口复用：市值读 fin_value_em 缓存（严格 cache-only 下
-    # 只读快照），成交额从 valid 的日线现算。开销实测可忽略（全 A 市值文件 5218 个约 60s）。
+    # 动态训练池在每个采样日筛选当时可见的标的。
+    # 复用市值缓存和日线成交额，严格只读模式下仅访问快照。
     pool_selector = None
     if pit_enabled:
         def _pit_selector(_date, _candidates, _timeline=selection_timeline):
@@ -1509,8 +1435,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         # 池选择器不再需要原始市值帧，释放内存（全 A 市值帧约 1GB）
         del market_caps
 
-    # ---- M7：构造逐日扩充池 U(K, t)（缺省 disabled → 空，走现行路径逐字不变）----
-    # 与 M6 的区别：M6 的选择器接收 candidates 再返回子集（训练侧用），M7 直接预算出
+    # 扩充池还用于选股和基准计算，因此按日构建整个面板。
     # {date: set} 面板，因为**选股域与基准**也要按同一份 U(t) 变化，不能只在训练侧生效。
     # 预算是 dates 全体（含训练段），因为训练采样日也落在 dates 上；基准只在测试段取用。
     if expansion_enabled:
@@ -1542,10 +1467,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             else:
                 print("[M7 扩充可投资域][WARN] U 全为空集，请检查市值数据与日期范围")
 
-        # 训练域复用 M6 的 pool_selector 接口（_build_train_xy 内按采样日调用）。
-        # 与 M6 的区别：M6 的选择器做"市值最小 K 只"的**替换**，M7 返回的是**并集** U(t)
-        # ——含全部在册成员 + 过门槛的新增。二者共用接口是为了让池过滤在截面打分之前生效
-        # （预登记第七节(b)：rank 标准化的标定基准 = 训练池本身）。
+        # 训练侧复用选择器接口，扩充模式返回原成员和新增标的的并集。
+        # 在截面排名前筛选，保证特征按训练池内的分布标定。
         # 缺失日期（如采样日不在 dates 上）返回 None = 不施加过滤，与现有退化语义一致。
         def _m7_selector(_date, _candidates, _panel=universe_panel):
             return _panel.get(pd.Timestamp(_date))
@@ -1553,7 +1476,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
 
         # 基准：当日 U(t) 的等权组合，成员**逐日变化**。不得退化成静态符号表——
         # 用"全部历史出现过的 U 成员并集"会把后期才入池的标的提前注入早期基准，
-        # 等价于给基准塞入它本不该有的成分（预登记§七）。
+        # 等价于给基准引入当日尚不可见的成员。
         # 位置必须在 U 面板构造完成之后：首版曾把它放在前面，读到空 dict，基准全 0。
         from jq_framework.factors.universe_expansion import panel_to_returns
         bench_ret = panel_to_returns(universe_panel, valid, dates[0])
@@ -1601,7 +1524,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     vol_backfilled = 0   # 放量过滤兜底补回数（诊断）
     os_filtered = 0      # 开盘强度执行层过滤净剔除数（诊断，第二日内因子）
     os_backfilled = 0    # 开盘强度过滤兜底补回数（诊断）
-    amp_filtered = 0     # 振幅执行层过滤净剔除数（诊断，第三日内因子，IC=-0.108 显著为负）
+    amp_filtered = 0  # 振幅过滤净剔除数
     amp_backfilled = 0   # 振幅过滤兜底补回数（诊断）
     direction_log = []  # 记录每窗口各因子方向，供分析
     # 归因原料（attribution=True 时填充）：每日各持仓股收益 + 每个调仓日各因子截面打分
@@ -1725,9 +1648,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             # ML/ridge 模式：directed 退化为纯因子列表（weight 不参与打分，仅供归因 hook 遍历 factor.name）
             directed = list(factors)
             # 模型档诊断日志（direction_log 的 sign/ic_mean/t/icir 在 ML/ridge 模式无意义，记 importance 代替）。
-            # [[ml-best-iter-degradation-blindspot]] 修复：direction_log 记录每窗口的 ml_status 与
-            # 细粒度 diag（empty/degraded/ok + has_val_set/best_iter），空仓与无验证集窗口全部可见，
-            # 不再被压成单一 insufficient_samples 或隐藏成 best_iter=0。
+            # 每窗记录训练状态、验证集可用性和最佳轮数，区分空仓原因。
             entry = {"window": wi, "train_end": train_end, "ml_status": _ml_diag["status"],
                      "ml_reason": _ml_diag.get("reason"),
                      "ml_best_iter": _ml_diag.get("best_iter"),
@@ -1786,7 +1707,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
 
         # 簇B分层：按因子 layer 标注把训练后的 directed 分片到各层（静态训练只算方向，权重来自
         # config，跨层无冲突；结果 dict 与单层路径各出各的测试段）。层容 + series 缓存子集化
-        # （series_caches 键 factor.name，按名字子集，无额外内存预算，见 [[backtest-perf-optimization]]）。
+        # 按因子名复用序列缓存。
         # 层状态(lstate)跨窗口延续：holdings 持有跨窗口，directed/series_cache 每窗口按新训练刷新。
         if layers_enabled:
             for _ln, _st in lstate.items():
@@ -1804,11 +1725,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                       f"{_diag_layers.get('slow', 0)}/{_diag_layers.get('medium', 0)}/"
                       f"{_diag_layers.get('fast', 0)} 层规格 {layer_specs}")
 
-        # 预算测试段因子序列缓存（linear + ml 共用）：把每调仓日×每股票从头算 rolling
-        # 降为每窗口每股票算一次 calc_series、调仓日索引。ML 路径同样受益——全市场 1800 只
-        # × 18 因子下预测侧逐点 calc 是主瓶颈（[[ml-training-fixes-gap-nan-degradation]] 后续
-        # 性能修复）。calc_series 尾 == calc（烟测验证），口径逐字不变；未实现 calc_series 的
-        # 因子缓存为空 dict，calc_cross_section 自动回退逐点路径。
+        # 每窗口预计算因子序列，调仓日按日期取值。
+        # 未实现 calc_series 的因子由 calc_cross_section 逐点计算。
         series_caches = _build_series_caches(valid, directed)
         # 分层分支复用同一份全局缓存（键 factor.name，composite_score 按名 lookup，
         # 任意层因子子集都命中，无额外内存预算）——替代 lstate reset 里置 None 的占位。
@@ -2083,7 +2001,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 # 漏斗第1层硬门：打分前清洗宇宙（config 门控，默认关→零回归）。
                 # 只在 static 合成打分路径应用（ML/ridge 打分域走下方统一 select_syms 口径，见下）。
                 # ST/流动性/停牌/新股：min_liquidity_turnover/max_suspension_days/min_listing_days
-                # 默认全空 → 恒返回原 current，逐字不变（[[funnel-top10-rewrite]] 第1刀）。
+                # 未启用时保留原候选集合。
                 if weighting not in ("ml", "ridge"):
                     hg = (mf.get("hard_gate") or {})
                     if hg.get("enabled") and any(
@@ -2095,20 +2013,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 # return_factors_cs 与 attribution 同步：attribution=True 时取回 cs_map 喂归因 hook，
                 # False 时合成函数只返 score（无 cs_map），此处补空 dict——cs_map 仅在下方
                 # `if attribution and new_syms` 段被读，False 路径不读，空 dict 安全。
-                # 打分域口径（2026-09-24 审计#11 修复，扩到线性分支）：选股打分域恒为
-                # universe（select_syms），benchmark 成分股绝不进排名。ML 分支 2026-09-04
-                # 已修（csi1000 选股 + csi300 基准时 csi300 大盘股混入 rank，实证曾混入
-                # 农行/中行/人保），线性分支当时漏修——universe 与 benchmark 不相交的池
-                # （如 csi500 + csi300 基准）会选出池外大盘股，且信号侧只打分 universe、
-                # 两侧口径分裂。csi1000 + 同池基准（compare_ml universe_bench）下
-                # union=universe，过滤为 no-op。宽训练池 ml_train_pool 的隔离逻辑已在
-                # 上游 select_syms/universe 层处理，此处不再特判。
-                # M7：选股域按当日 U(t) 逐日收窄（缺省 expansion_enabled=false → 走
-                # 上面的 select_syms 静态过滤，逐字不变）。**必须替换而非叠加**：
-                # select_syms 是 csi1000 成员集，若先按它过滤再与 U 求交，扩充进来的
-                # 非成员会被全部滤掉，M7 就退化成了基线。U(t) 已含当日全部在册成员，
-                # 因此直接以 U(t) 为准。必须用**当日**的 U(t)，不能用历史并集，否则
-                # 早期调仓日会选到当日尚未入池的标的。
+                # 基准行情可用于收益计算，只有当日选股范围内的标的参与排名。
+                # 扩充池包含新增标的，须直接使用当日集合，先过滤原成员会漏选。
                 if expansion_enabled:
                     _u = universe_panel.get(date)
                     current = {s: d for s, d in current.items() if _u is None or s in _u}
@@ -2182,7 +2088,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                     os_filtered += ostats["filtered"]
                     os_backfilled += ostats["backfilled"]
                 # 第三因子（链式）：amplitude 用分钟 valid_min，输入是上一因子输出 _pending。
-                # IC=-0.108 显著为负（振幅大→未来差），信号取负→保低振幅滤高振幅。
+                # 保留低振幅标的，过滤高振幅标的。
                 amp_cfg = ifilt.get("amplitude", {}) if ifilt.get("enabled") else {}
                 if amp_cfg.get("enabled", False) and amp_cfg and valid_min is not None:
                     _pending, astats = filter_by_amplitude(
@@ -2300,9 +2206,7 @@ def main():
         sys.stdout.reconfigure(line_buffering=True)
     except (AttributeError, OSError):
         pass
-    # 命令行直跑兜底内存护栏（RLIMIT_AS 12G）：对比 compare_ml.py 场景级 worker 各自受限，
-    # 本入口对单进程也设上限，防 walk-forward 直跑时全市场×Alpha158 单进程就吃爆内存拖死整机。
-    # 仅影响自身进程；设失败静默跳过（尽力防护，不阻断）。
+    # 尝试限制当前进程的虚拟地址空间。平台不支持时仍需由调用方监控内存。
     try:
         import resource
         _limit = 12 * 1024**3

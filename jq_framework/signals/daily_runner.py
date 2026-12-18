@@ -38,7 +38,7 @@ def _futures_variety(sym: str) -> str:
 
 
 def load_config(path: str | None = None, market: str | None = None) -> dict:
-    """加载配置。path=None 时走发现链（private/configs → configs → config.yaml）。"""
+    """加载指定配置，未指定路径时使用框架的配置查找顺序。"""
     from jq_framework.config.loader import load_config as _framework_load
     return _framework_load(path, market)
 
@@ -58,11 +58,10 @@ def _need_carry(strat) -> bool:
 
 
 def _is_strategy_allowed(data_market: str, strat_name: str, ds: dict) -> bool:
-    """信号出口白名单判断（纯函数，可单测）。
+    """按市场检查策略是否允许生成每日信号。
 
-    期货收敛到 TSMOM 核心（治理结论）：futures_strategies 白名单命中才出货，
-    被否策略(reversal/triple_factor)仍注册但不进每日信号。A 股 stock_strategies
-    留空=默认全部 stock 策略出货（零回归）。与历史行为逐字一致。
+    期货未配置名单时允许全部策略，显式空列表会关闭所有期货策略。
+    股票名单为空或未配置时均允许全部股票策略。
     """
     if data_market == "futures":
         allow = ds.get("futures_strategies")
@@ -95,8 +94,7 @@ def run_daily(cfg: dict) -> list[dict]:
         strat, market = build_strategy(strat_cfg)
         # 策略 type(stock/cta) 映射到数据层市场名(stock/futures)
         data_market = "stock" if market == "stock" else "futures"
-        # 信号出口白名单：期货收敛到 TSMOM 核心（治理结论），被否策略仍注册供研究层
-        # 但不进每日信号。A 股 stock_strategies 留空=默认全部 stock 策略出货（零回归）。
+        # 注册的策略可以单独运行，但生成日报还需通过市场名单检查。
         ds = cfg.get("daily_signal", {})
         if not _is_strategy_allowed(data_market, strat_name, ds):
             continue
@@ -171,8 +169,7 @@ def run_daily(cfg: dict) -> list[dict]:
                   f"无数据、信号已退回 X0 原始主连口径（含换月跳空）: "
                   f"{','.join(fallback)}", flush=True)
 
-    # 第三步 carry 覆盖 fail-loud：静默降级（无源/过期品种腿=0 → 组合实为半信号）
-    # 比没有信号更危险——覆盖率低于阈值必须醒目告警（强化计划第三步）
+    # 展期数据缺失时部分信号可能被置零，需提示当日覆盖情况。
     cov = _carry_coverage_line(records)
     if cov:
         print(cov, flush=True)
@@ -186,12 +183,11 @@ def run_daily(cfg: dict) -> list[dict]:
     return records
 
 
-# 第三步 carry fail-loud：覆盖率告警阈值（强化计划：活跃品种 < 8 即醒目告警——
-# carry 缺数据的品种组合静默退化为 0.5×TSMOM 半信号，比没有信号更危险）
+# 覆盖率过低时告警，避免组合缺少输入而未被发现。
 _CARRY_WARN_THRESHOLD = 8
 # carry 新鲜度容差（日历天）：展期序列末值滞后价格数据超此值 → 过期（腿信号吃旧值）
 _CARRY_STALE_DAYS = 14
-# 完整/短史分界（carry 缓存实测两组：2018-01-02 起 vs 2021-09-22 起，中间无中间态）
+# 按序列起始日期区分覆盖长度。
 _CARRY_FULL_SINCE = pd.Timestamp("2021-01-01")
 
 
