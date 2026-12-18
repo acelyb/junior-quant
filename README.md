@@ -1,50 +1,49 @@
 # junior-quant
 
-junior-quant 是面向 A 股与期货的 Python 研究框架。它提供数据读取、因子计算、策略信号和组合回测接口。用内置合成行情即可验证安装和自己的扩展。
+用 Python 研究 A 股和期货。你可以给一组股票打分、用历史行情模拟交易，也可以把期货策略给出的多空方向换算成手数。
 
-[快速开始](#快速开始) · [框架设计](#框架设计) · [操作指南](#操作指南) · [配置](#配置) · [扩展接口](#扩展接口) · [开发约定](AGENTS.md)
+[快速开始](#快速开始) · [系统架构](architecture/README.md) · [按任务查指南](#操作指南) · [扩展接口](#扩展接口) · [开发约定](AGENTS.md)
 
 ## 快速开始
 
-使用 Python 3.10 或更高版本，在独立环境中安装。
+使用 Python 3.10 或更高版本，在独立环境中安装。第一次运行用程序生成的模拟行情，无需申请数据接口或准备配置文件。
 
 ```bash
 git clone https://github.com/acelyb/junior-quant.git
 cd junior-quant
+python -m venv .venv
+source .venv/bin/activate
 python -m pip install -e .
 python -m jq_framework.examples.run_demo
 ```
 
-[示例](jq_framework/examples/run_demo.py)自行生成行情，无需联网、凭据或本地配置。末尾应看到 `direction 取值合法` 和 `target_pos 在 [0, 1]`。后续命令均在仓库根目录运行。
+以上命令适用于 Bash。已有检出和 Python 环境时，从仓库根目录执行最后两行即可。安装依赖可能需要联网，[示例](jq_framework/examples/run_demo.py)可以离线运行。
+
+**怎样判断成功？** 终端会列出 20 个模拟标的中得分最高的 5 个，再打印两条策略信号。末尾应出现 `direction 取值合法` 和 `target_pos 在 [0, 1]`。即使策略输出 `hold` 也属正常，表示当前没有新的交易指令。合成示例只验证框架能否运行，不能据此判断盈利能力。
 
 ## 框架设计
 
-框架把行情获取和信号计算分开。同一套计算逻辑可以接收合成数据、历史切片或最新行情。根据研究问题选择入口。
-
 ```mermaid
-flowchart TD
-    D["按日期升序的日线"] -->|"多标的"| F["FactorBase · 每只标的计算一个值"]
-    F --> C["同日截面处理与组合打分"]
-    C --> R["按分数排名，生成目标组合"]
-    D -->|"单标的"| S["StrategyBase · on_bar 读取历史行情"]
-    S --> T["Signal · 方向和目标仓位"]
+flowchart LR
+    D["模拟日线"] --> F["比较同一天的多个标的"]
+    F --> C["计算因子并合成分数"]
+    C --> R["按分数选出前五名"]
+    D --> S["观察一个标的的历史走势"]
+    S --> T["策略给出方向和目标仓位"]
 ```
 
-- **比较同一天的多个标的**　为 [FactorBase](jq_framework/factors/base.py) 实现 `calc`。框架通过 `calc_cross_section` 对齐本次传入的标的，并处理极端值和量纲差异。
-- **判断一个标的的方向**　为 [StrategyBase](jq_framework/strategies/base.py) 实现 `on_bar`。调用方负责截断行情，策略返回交易意图，回测再根据执行规则计算持仓、费用和收益。
-
-示例分别演示这两条路径。组合打分显示前五名，单标的策略独立读取日线。扩展代码见[因子与策略示例](#扩展接口)。
+这两条路径可以独立运行。示例走到排名和信号就结束了。要计算实际持仓、费用和净值，还要让回测引擎按交易规则模拟成交。详见[整体数据流](architecture/README.md#数据怎样流动)和[模块调用图](architecture/README.md#模块如何调用)。
 
 ## 操作指南
 
-| 任务 | 入口 | 准备工作 |
+| 你想做什么 | 先读哪里 | 需要准备什么 |
 |---|---|---|
-| 预检、预热和冻结缓存 | [数据指南](skills/jq-update-data/SKILL.md) | 联网取数先安装 `.[data]` |
-| 训练和检查标签、早停 | [模型训练](skills/jq-train-ml/SKILL.md) | 安装 `.[ml]`，示例在内存中训练 |
-| 核对走步窗口和样本外区间 | [走步回测](skills/jq-backtest/SKILL.md) | 合成示例使用 `.[ml]` |
-| 计算目标组合、核对持仓 | [预测](skills/jq-predict/SKILL.md) | 先运行静态权重示例 |
-| 排查导入或运行单测 | [调试指南](skills/jq-debug/SKILL.md) | 按受测模块安装依赖 |
-| 修改代码和文档 | [开发工作流](skills/jq-workflow/SKILL.md) | 核对分支、公开范围和验证结果 |
+| 用历史数据检验选股效果 | [走步回测](skills/jq-backtest/SKILL.md) | 安装 `.[ml]`，用合成数据练习分段训练和测试 |
+| 训练一个打分模型 | [模型训练](skills/jq-train-ml/SKILL.md) | 安装 `.[ml]`，在内存中验证标签、早停和列顺序 |
+| 生成目标名单、核对旧仓 | [预测](skills/jq-predict/SKILL.md) | 先用基础安装运行静态权重示例 |
+| 接入真实行情、冻结缓存 | [数据指南](skills/jq-update-data/SKILL.md) | 安装 `.[data]`，先检查[配置](#配置)和缓存位置 |
+| 计算期货手数、检查组合 | [期货工具](#期货工具) | 先看命令帮助和输出路径 |
+| 排查报错或运行测试 | [调试指南](skills/jq-debug/SKILL.md) | 核对解释器和所需的[安装选项](#安装选项) |
 
 ### 安装选项
 
@@ -104,76 +103,23 @@ python scripts/futures_factor_health.py --help
 
 ### 写一个因子
 
-继承 [FactorBase](jq_framework/factors/base.py)，用截至当前时点的数据计算单个标量。样本不足时返回 `None`。框架按值越大越好排序，反向指标需在计算时调整符号。
-
-```python
-import pandas as pd
-
-from jq_framework.factors.base import FactorBase
-
-
-class MyFactor(FactorBase):
-    """计算最近 20 个交易日的收盘价变化率。"""
-
-    name = "my_factor"
-
-    def calc(self, df: pd.DataFrame) -> float | None:
-        """从升序日线计算变化率，历史不足时返回 None。"""
-        if len(df) < 21:
-            return None
-        close = df["close"]
-        return float(close.iloc[-1] / close.iloc[-21] - 1)
-```
-
-把类放进可导入的模块，再将对应项加入本地配置的 `multifactor.factors`。可参考[示例因子](jq_framework/factors/examples/demo_factors.py)。
-
-```yaml
-multifactor:
-  factors:
-    my_factor:
-      module: "my_package.my_factor"
-      class: "MyFactor"
-      family: "trend"
-      weight: 1.0
-```
+实现 [FactorBase](jq_framework/factors/base.py) 的 `calc`，只能使用截至计算日的数据。负向因子必须取负号，保持值越大排名越高。框架通过 `calc_cross_section` 在同一天比较这些值。[从 20 日涨幅开始](architecture/extensions.md#写一个因子)。
 
 ### 写一个策略
 
-继承 [StrategyBase](jq_framework/strategies/base.py)，在 `on_bar` 中返回 `Signal`。
-分窗回测会重建实例，计算时从传入的历史行情恢复所需信息。完整示例见[教学策略](jq_framework/strategies/examples/demo_strategies.py)。
-
-```python
-import pandas as pd
-
-from jq_framework.strategies.base import Signal, StrategyBase
-
-
-class MyStrategy(StrategyBase):
-    """演示如何从当前行情生成信号。"""
-
-    default_params = {"window": 20}
-
-    def on_bar(self, bars: pd.DataFrame) -> Signal:
-        """按最新收盘价与均线的关系给出目标仓位。"""
-        window = self.params["window"]
-        if len(bars) < window:
-            return Signal(direction="hold")
-        close = bars["close"].tail(window)
-        price = float(close.iloc[-1])
-        if price > close.mean():
-            return Signal(direction="long", target_pos=1.0, price=price)
-        return Signal(direction="flat", price=price)
-```
+实现 [StrategyBase](jq_framework/strategies/base.py) 的 `on_bar`，返回方向和目标仓位。调用方负责按日期截断行情。**不要保存跨 bar 状态**，分窗回测会重建策略实例。[用均线判断方向](architecture/extensions.md#写一个策略)，再用[已知价格自检](architecture/extensions.md#用一组已知价格检查结果)。
 
 ## 模块索引
 
-| 模块 | 用途 |
+| 设计说明 | 源码 |
 |---|---|
-| [数据](jq_framework/data/fetchers/) | 行情、成分、基本面、期货连续合约与换月复权 |
-| [因子](jq_framework/factors/) · [策略](jq_framework/strategies/) | 截面处理、合成与策略适配 |
-| [回测](jq_framework/backtest/) | 单标的、组合与分窗回放 |
-| [风控](jq_framework/risk/) · [组合](jq_framework/portfolio/) | 风险预算、手数和保证金 |
-| [信号](jq_framework/signals/) | 生成目标组合和每日信号 |
+| [配置与数据](architecture/data.md) | [配置加载](jq_framework/config/) · [行情与缓存](jq_framework/data/fetchers/) |
+| [评分与方向](architecture/scoring.md) | [因子](jq_framework/factors/) · [策略](jq_framework/strategies/) |
+| [模型存取与每日信号](architecture/signals.md) | [信号](jq_framework/signals/) |
+| [成交、费用与净值](architecture/backtest.md) | [回测](jq_framework/backtest/) |
+| [仓位与保证金](architecture/risk.md) | [风控](jq_framework/risk/) · [组合](jq_framework/portfolio/) |
+
+按[开发工作流](skills/jq-workflow/SKILL.md)核对分支、公开范围和验证结果。提交标题使用 `类型(模块): 简短说明`，例如 `feat(factors): 增加因子注册接口`。关键实现变化时同步更新设计文档。大批量运行前按[内存预算](skills/jq-workflow/SKILL.md#内存预算与动态调整)检查可用量。
 
 ## 数据源与许可
 
