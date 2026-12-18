@@ -21,6 +21,16 @@ python scripts/preflight.py --config configs/example.yaml --start 2019-01-01 --a
 
 预检在本地读取缓存。按日线、成分、指数、分钟数据分别看缺失和滞后。日线文件键包含股票代码、复权方式和起点，同一股票换起点会命中另一份数据。预检把滞后超过七个自然日的股票列为警告，若要生成当日预测，还需比对实际行情末日与目标交易日。
 
+若要比较不同起点文件的历史跨度，可运行[日线扫描](../../scripts/scan_cache_coverage.py)。示例依赖已有的成分缓存，缺失时会停止。先确认输出路径未使用。
+
+```bash
+python scripts/scan_cache_coverage.py --config configs/example.yaml \
+  --universe csi300 --read-only --history-since 2019-01-01 \
+  --asof 2025-12-31 --out reports/coverage-review.csv
+```
+
+`--read-only` 禁止联网和更新缓存，仍会写报告。省略它可能刷新成分名单。默认报告为 `reports/cache_coverage_<股票池>.csv`，同名会覆盖。可加 `--sample 3` 先检查前三只。起点、末日和无可用日线分别计数，见[数据设计](../../docs/data.md#一份日线怎样进入缓存)。
+
 ## 按缺口更新
 
 以下命令会联网并写入活动缓存。可先给日线命令加 `--limit 3` 检查数据源，再去掉限制更新全池。

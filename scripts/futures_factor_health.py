@@ -327,6 +327,7 @@ def health_card(cfg: dict, train_days: int, test_days: int, step_days: int,
 
     suite：governance（默认，因子全集）| tsmom_ens（lookback 参数曲面四点，
     见 _SUITE_TSMOM_ENS 注释——同一 L1O 组合基准上对比集成 vs 单点）。
+    默认套件缺少因子或没有分窗结果时返回空表，命令行跳过写盘。
     read_only：cache-only 不拉网（复核跑法；默认 False 与历史行为一致）。
     """
     # 1) 收集全因子跨窗序列 + 单跑卡
@@ -339,7 +340,7 @@ def health_card(cfg: dict, train_days: int, test_days: int, step_days: int,
               "         factor_health:\n"
               '           factors: ["<因子1>", "<因子2>"]\n'
               '           extra_carriers: ["<策略名>"]')
-        return rows, series_map
+        return pd.DataFrame()
     rows: list[dict] = []
     series_map: dict = {}
     if suite == _SUITE_TSMOM_ENS:
