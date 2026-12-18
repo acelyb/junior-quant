@@ -5,6 +5,8 @@ description: 用 junior-quant 自带工具更新行情、指数成分和基本�
 
 # 更新与检查数据
 
+执行大批量任务前按[内存预算与动态调整](../jq-workflow/SKILL.md#内存预算与动态调整)检查余量。按标的分批预热，再检查全池覆盖。
+
 从仓库根目录运行。联网取数需要安装 `python -m pip install -e '.[data]'`。先确认用户指定的标的池、日期、复权方式及缓存位置。`QUANT_CACHE_DIR` 可以覆盖缓存位置，`QUANT_STRICT_CACHE=1` 或冻结目录会阻止预热。复现旧实验时保留指定快照。
 
 [安装选项](../../README.md#安装选项)列出各数据源的准备工作。新建本地配置时通过 `--config configs/local.yaml` 或 `JQ_CONFIG` 指定路径，先核对配置与实际缓存目录。
