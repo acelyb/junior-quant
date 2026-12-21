@@ -65,3 +65,13 @@ flowchart TD
 [分钟行情](../jq_framework/data/fetchers/fetcher_minute.py)、[资金流](../jq_framework/data/fetchers/fetcher_fundflow.py)和[一致预期](../jq_framework/data/fetchers/fetcher_consensus.py)有各自的数据接口。接入前核对[额外依赖与限制](../README.md#数据源附加依赖)。冻结一份日线缓存不能证明其他来源也已冻结。
 
 **验证入口**　用[数据完整性测试](../tests/test_data_integrity.py)核对写入与更新，用[历史成分测试](../tests/test_constituent_history.py)和[财务归档测试](../tests/test_financial_archive.py)核对历史边界。
+
+## 展期数据缺失时如何处理
+
+[期货取数](../jq_framework/data/fetchers/fetcher_futures.py)用主连交易日历逐日请求展期收益率。先区分是否有交易日，再看多少天有有效观测。
+
+- 已知无来源品种直接返回空表。请求区间没有交易日时不发逐日请求，也不新建空缓存。
+- 部分日期失败时记录缺失天数和总天数。只保留有效日期，真实零值保留。已有历史仍需通过合并校验。
+- 有交易日却没有一条有效观测时抛出 `DataFetchError`，保留原缓存。需要该序列的回测停止，先核对数据源和历史覆盖。
+
+只读模式只读取现有缓存。只读或命中未过期的空缓存时，会告警并返回空表，保留原文件。旧版空文件无法证明当时取数成功，复跑前请核对覆盖日期。

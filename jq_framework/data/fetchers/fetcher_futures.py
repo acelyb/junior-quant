@@ -22,6 +22,8 @@ _cache_path/_atomic_write_parquet/_load_config/read_only/增量范式。
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import logging
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -47,6 +49,8 @@ from jq_framework.data.fetchers.fetcher import (
 from jq_framework.data.fetchers import snapshot as _snapshot
 # 批量回填复用限流和重试机制。
 from jq_framework.data.fetchers._ratelimit import Throttle, retry_backoff
+
+_LOGGER = logging.getLogger(__name__)
 
 # 主连口径：新浪连续合约代码后缀。默认主信号 X0，其余对照。
 CONTINUOUS_CONTRACTS = {"X0", "X88", "X99"}
@@ -510,6 +514,7 @@ def get_roll_yield_series(var: str, start_day: str | None = None,
     正=backwardation(近月升水)。carry 定向：sign(roll_yield) 即方向信号。
 
     返回: DataFrame[date, roll_yield, near_by, deferred]，date 为日期，升序。
+    部分交易日缺失时告警。有交易日但全部无效时抛出 DataFetchError。
     read_only: True = cache-only（命中即读、不拉网不写）。
     start_day: 起始日（YYYYMMDD）。None 时默认用 config futures.start（M4：曾写死最近 3 年，
     导致 2018-2023 前段 carry_map 空、tsmom_carry 退化为纯 TSMOM；现改读样本起点，缺省回退 3 年）。
@@ -524,21 +529,23 @@ def get_roll_yield_series(var: str, start_day: str | None = None,
         return pd.DataFrame(columns=["date", "roll_yield", "near_by", "deferred"])
 
     max_days = cfg.get("max_cache_days", 1)
-    full_refresh_days = cfg.get("full_refresh_days", 30)
 
     if start_day is None:
         start_day = _carry_start_default(cfg)
 
-    # read_only：cache-only
-    if read_only:
-        if path.exists():
-            return pd.read_parquet(path)
+    if read_only and not path.exists():
         raise _snapshot.StrictCacheMiss(
-            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；修复：运行 python scripts/prewarm_cache.py --futures 预热后重跑）")
-
-    # 快路径
-    if not _need_refresh(path, max_days):
-        return pd.read_parquet(path)
+            f"只读模式缓存缺失: {path.name}（拒绝联网/写盘；"
+            "修复：运行 python scripts/prewarm_cache.py --futures 预热后重跑）"
+        )
+    if read_only or not _need_refresh(path, max_days):
+        cached = pd.read_parquet(path)
+        if cached.empty:
+            _LOGGER.warning(
+                "展期缓存 %s 为空，无法确认历史取数是否成功，请核对覆盖范围",
+                path.name,
+            )
+        return cached
 
     # 全量路径（carry 是逐日调用，量小，直接全量重拉时间序列最稳，不做增量）
     df = _fetch_roll_yield_series(var, start_day, end_day)
@@ -548,7 +555,8 @@ def get_roll_yield_series(var: str, start_day: str | None = None,
             df, reason = _merge_full_refresh(cached, df, "", f"carry_{var}", path.parent)
             if df is None:
                 raise DataFetchError(f"展期收益率刷新失败，已保留既有历史 {path.name}: {reason}")
-    _atomic_write_parquet(path, df)
+    if not df.empty:
+        _atomic_write_parquet(path, df)
     return df
 
 
@@ -587,21 +595,35 @@ def _fetch_roll_yield_series(var: str, start_day: str | None,
     rows = []
     # 按日回填需要限流并在失败后退避。
     th = Throttle(min_interval=0.1)
-    for d in days:
+    for day in days:
         try:
             with th:
-                ry = retry_backoff(
-                    lambda: ak.get_roll_yield(date=d, var=var),
-                    # 东财瞬时限流/JSON 解析失败属暂时性，值得退避重试；真·结构化空直接跳过
-                    is_retryable=lambda e: True,
-                    retries=3, base=2.0,
+                result = retry_backoff(
+                    lambda day=day: ak.get_roll_yield(date=day, var=var),
+                    is_retryable=lambda _: True,
+                    retries=3,
+                    base=2.0,
+                    error=DataFetchError,
                 )
-            if not ry or not isinstance(ry, (tuple, list)) or len(ry) < 3:
+            if not isinstance(result, (tuple, list)) or len(result) < 3:
                 continue
-            rows.append({"date": d, "roll_yield": float(ry[0]),
-                         "near_by": str(ry[1]), "deferred": str(ry[2])})
-        except Exception:
-            continue  # 单日失败跳过（源偶发），不全盘中断
+            value = float(result[0])
+        except (DataFetchError, TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(value):
+            rows.append({
+                "date": day,
+                "roll_yield": value,
+                "near_by": str(result[1]),
+                "deferred": str(result[2]),
+            })
+    if days and not rows:
+        raise DataFetchError(f"{var} 展期取数无有效结果，共 {len(days)} 日")
+    if len(rows) < len(days):
+        _LOGGER.warning(
+            "%s 展期数据缺失 %d/%d 日，仅使用有效观测",
+            var, len(days) - len(rows), len(days),
+        )
     df = pd.DataFrame(rows)
     if df.empty:
         return pd.DataFrame(columns=["date", "roll_yield", "near_by", "deferred"])
