@@ -18,6 +18,7 @@ import yaml
 
 from jq_framework.data.fetchers.fetcher import get_index_constituents, get_batch_daily
 from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
+from jq_framework.factors import base as factor_base
 from jq_framework.factors.composite import load_factor
 from jq_framework.factors.ic import calc_factor_ic, calc_composite_ic, ic_summary, interpret
 
@@ -51,11 +52,7 @@ def run_ic_analysis(cfg: dict, universe: str | None = None,
     if has_fund:
         if verbose:
             print("拉取基本面数据（估值+财务）注入基本面因子 ...")
-        try:
-            fund_data = build_fundamental_data(syms, progress=verbose)
-        except Exception as e:
-            if verbose:
-                print(f"  基本面数据拉取失败: {e}")
+        fund_data = build_fundamental_data(syms, progress=verbose)
 
     results = {}
     # 单因子
@@ -63,6 +60,7 @@ def run_ic_analysis(cfg: dict, universe: str | None = None,
         if verbose:
             print(f"\n计算因子 [{name}] IC ...")
         factor = load_factor(spec)
+        factor_base.bind_factor_inputs(factor, universe)
         if getattr(factor, "is_fundamental", False) and fund_data is not None:
             factor.set_fundamental_data(fund_data)
         ic = calc_factor_ic(price_dfs, factor, horizon=horizon, freq=freq)
@@ -78,10 +76,10 @@ def run_ic_analysis(cfg: dict, universe: str | None = None,
         print(f"\n计算 [合成打分] IC ...")
     factors = [(load_factor(spec), spec.get("weight", 1.0))
                for spec in mf["factors"].values()]
-    if fund_data is not None:
-        for factor, _ in factors:
-            if getattr(factor, "is_fundamental", False):
-                factor.set_fundamental_data(fund_data)
+    for factor, _ in factors:
+        factor_base.bind_factor_inputs(factor, universe)
+        if fund_data is not None and getattr(factor, "is_fundamental", False):
+            factor.set_fundamental_data(fund_data)
     # 合成 IC 与回测用同一 combine 路径（None=flat 默认；twolevel 时反映分层合成打分）
     combine_cfg = {k: mf.get(k) for k in ("combine", "families", "orthogonalize")}
     ic = calc_composite_ic(price_dfs, factors, horizon=horizon, freq=freq,

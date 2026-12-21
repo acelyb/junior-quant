@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
+from jq_framework.factors import base
 from jq_framework.factors.base import FactorBase
 from jq_framework.factors.composite import composite_score
 
@@ -37,6 +38,19 @@ def _future_return(dates, closes, idx: int, n: int) -> float | None:
     return c1 / c0 - 1
 
 
+def _index_prices(
+    price_dfs: dict[str, pd.DataFrame],
+) -> tuple[dict[str, pd.DataFrame], list]:
+    """先跳过批量取数的空表。非空行情必须包含日期列。"""
+    sym_data = {
+        symbol: frame.set_index("date")
+        for symbol, frame in price_dfs.items()
+        if frame is not None and not frame.empty
+    }
+    all_dates = sorted({d for frame in sym_data.values() for d in frame.index})
+    return sym_data, all_dates
+
+
 def calc_factor_ic(price_dfs: dict[str, pd.DataFrame], factor: FactorBase,
                    horizon: int = 10, freq: int = 5) -> pd.DataFrame:
     """
@@ -49,33 +63,8 @@ def calc_factor_ic(price_dfs: dict[str, pd.DataFrame], factor: FactorBase,
 
     返回: DataFrame[date, ic]，每日（采样点）的 Rank IC
     """
-    # 对齐所有股票的日期轴
-    all_dates = sorted(set().union(*[set(df["date"]) for df in price_dfs.values()]))
-    # 每只股票的 close 序列，按日期对齐（用 dict 加速）
-    sym_data = {}
-    for sym, df in price_dfs.items():
-        if df.empty:
-            continue
-        d = df.set_index("date")
-        sym_data[sym] = d
-
-    # 向量化捷径：因子若实现了 calc_series，每只股票只算一次全序列、按采样日索引，
-    # 替代"每个采样日截断 df 再从头算 rolling"的 O(n²) 退化。口径与逐点 calc_value
-    # 逐字一致（纯 rolling/前缀运算只回看过去）。未实现则 series_map 为空、回退原路径。
-    series_map: dict[str, pd.Series] = {}
-    use_series = False
-    try:
-        use_series = factor.calc_series is not FactorBase.calc_series
-    except AttributeError:
-        use_series = False
-    if use_series:
-        for sym, d in sym_data.items():
-            try:
-                s = factor.calc_series(d)
-            except Exception:
-                s = None
-            if s is not None:
-                series_map[sym] = s
+    sym_data, all_dates = _index_prices(price_dfs)
+    series_map = base.build_series_cache(factor, sym_data)
 
     records = []
     # 采样时点：保证有 horizon 天的未来数据
@@ -96,18 +85,10 @@ def calc_factor_ic(price_dfs: dict[str, pd.DataFrame], factor: FactorBase,
 
             if sym in series_map:
                 fv = series_map[sym].get(date)
-                if fv is not None and (not isinstance(fv, float)) and hasattr(fv, "__float__"):
-                    fv = float(fv)
-                if fv is not None and isinstance(fv, float) and np.isnan(fv):
-                    fv = None
             else:
-                # 截到 date 的数据算因子（位置切片，含 date 行；与 d.loc[:date] 等价）
                 sub = d.iloc[:pos + 1]
-                try:
-                    fv = factor.calc_value(sub, symbol=sym, date=date)
-                except Exception:
-                    fv = None
-            if fv is None or (isinstance(fv, float) and np.isnan(fv)):
+                fv = factor.calc_value(sub, symbol=sym, date=date)
+            if fv is None or pd.isna(fv):
                 continue
             # 未来 horizon 日收益：复用上面已算的 pos，省掉原来的 closes.index.get_loc(date)
             closes = d["close"]
@@ -143,8 +124,7 @@ def calc_composite_ic(price_dfs: dict[str, pd.DataFrame],
     combine_cfg: 透传给 composite_score（None=flat，与回测一致）。twolevel 合成 IC
                  反映"分层正交+风险预算"后组合打分的预测力，与 flat 可比。
     """
-    all_dates = sorted(set().union(*[set(df["date"]) for df in price_dfs.values()]))
-    sym_data = {sym: df.set_index("date") for sym, df in price_dfs.items() if not df.empty}
+    sym_data, all_dates = _index_prices(price_dfs)
 
     records = []
     for i in range(0, len(all_dates) - horizon, freq):

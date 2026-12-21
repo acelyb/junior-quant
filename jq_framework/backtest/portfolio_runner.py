@@ -21,6 +21,7 @@ import yaml
 from jq_framework.data.fetchers.fetcher import (get_index_constituents, get_batch_daily, get_index_daily,
                           get_stock_industry_map, get_index_real_daily)
 from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
+from jq_framework.factors import base as factor_base
 from jq_framework.factors.composite import load_factor, composite_score, select_portfolio, compute_turnover
 from jq_framework.risk.timing import MarketTimer
 from jq_framework.backtest.limits import is_tradeable
@@ -78,6 +79,9 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     factors = [(load_factor(spec), spec.get("weight", 1.0))
                for spec in mf["factors"].values()]
 
+    for factor, _ in factors:
+        factor_base.bind_factor_inputs(factor, universe)
+
     # 行业中性化（可选）：拉申万一级行业映射，注入各因子
     industry_neutral = mf.get("industry_neutral", False)
     industry_map = None
@@ -101,16 +105,12 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     if has_fund:
         if verbose:
             print("拉取基本面数据（估值+财务）注入基本面因子 ...")
-        try:
-            fund_data = build_fundamental_data(all_syms, progress=verbose)
-            for factor, _ in factors:
-                factor.set_fundamental_data(fund_data)
-            if verbose:
-                ok = sum(1 for v in fund_data.values() if v is not None and not v.empty)
-                print(f"  基本面数据: {ok}/{len(all_syms)} 只股票就绪")
-        except Exception as e:
-            if verbose:
-                print(f"  基本面数据拉取失败，基本面因子将返回 None: {e}")
+        fund_data = build_fundamental_data(all_syms, progress=verbose)
+        for factor, _ in factors:
+            factor.set_fundamental_data(fund_data)
+        if verbose:
+            ok = sum(v is not None and not v.empty for v in fund_data.values())
+            print(f"  基本面数据: {ok}/{len(all_syms)} 只股票就绪")
 
     # 5. 逐日回测（次日开盘成交 + 风控）
     top_n = mf["select"]["top_n"]

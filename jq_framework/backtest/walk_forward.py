@@ -35,6 +35,7 @@ from jq_framework.data.fetchers.fetcher import (get_index_constituents, describe
                           get_index_real_daily)
 from jq_framework.data.fetchers.constituent_history import load_membership_timeline
 from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
+from jq_framework.factors import base as factor_base
 from jq_framework.factors.composite import load_factor, composite_score, select_portfolio, compute_turnover
 from jq_framework.factors.composite_ml import composite_score_ml
 from jq_framework.factors.ml_diagnostics import summarize_ml_exposure
@@ -306,24 +307,10 @@ def _build_series_caches(valid: dict, factors: list) -> dict:
     从头算 rolling"降为"每窗口每股票算一次全序列、调仓日按日期索引"。
     返回 {factor.name: {symbol: Series(index=date)}}。
     """
-    from jq_framework.factors.base import FactorBase
-    caches = {}
-    for f, _ in factors:
-        if f.calc_series is FactorBase.calc_series:
-            continue  # 未实现向量化，跳过（calc_cross_section 走原路径）
-        sym_map = {}
-        for sym, df in valid.items():
-            if df is None or df.empty:
-                continue
-            d = df.set_index("date") if "date" in df.columns else df
-            try:
-                s = f.calc_series(d)
-            except Exception:
-                s = None
-            if s is not None:
-                sym_map[sym] = s
-        caches[f.name] = sym_map
-    return caches
+    return {
+        factor.name: factor_base.build_series_cache(factor, valid)
+        for factor, _ in factors
+    }
 
 
 def _apply_hard_gate(current: dict, date, cfg: dict) -> dict:
@@ -1229,6 +1216,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                          "manual": False}
                 factors.append((load_factor(fspec), fspec["weight"]))
 
+    for factor, _ in factors:
+        factor_base.bind_factor_inputs(factor, universe, read_only=read_only)
+
     # 行业中性化注入（补齐：walk-forward 原本缺失，与 portfolio_runner 对齐）
     industry_neutral = mf.get("industry_neutral", False)
     if industry_neutral:
@@ -1254,19 +1244,17 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     if has_fund:
         if verbose:
             print("拉取基本面数据（估值+财务）注入基本面因子 ...")
-        try:
-            fund_options = {"allow_partial_cache": True} if bt.get("allow_partial_financial_cache") else {}
-            fund_data = build_fundamental_data(all_syms, progress=verbose, read_only=read_only, **fund_options)
-            for factor, _ in factors:
-                factor.set_fundamental_data(fund_data)
-            if verbose:
-                ok = sum(1 for v in fund_data.values() if v is not None and not v.empty)
-                print(f"  基本面数据: {ok}/{len(all_syms)} 只股票就绪")
-        except Exception as e:
-            if bt.get("allow_partial_financial_cache"):
-                raise
-            print(f"[WARN] 基本面数据拉取失败，基本面因子将返回 None（特征降级）: {e}",
-                  flush=True)
+        fund_options = {}
+        if bt.get("allow_partial_financial_cache"):
+            fund_options["allow_partial_cache"] = True
+        fund_data = build_fundamental_data(
+            all_syms, progress=verbose, read_only=read_only, **fund_options
+        )
+        for factor, _ in factors:
+            factor.set_fundamental_data(fund_data)
+        if verbose:
+            ok = sum(v is not None and not v.empty for v in fund_data.values())
+            print(f"  基本面数据: {ok}/{len(all_syms)} 只股票就绪")
 
     # 风控
     risk_cfg = mf.get("risk", {})
