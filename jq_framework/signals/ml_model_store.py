@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from jq_framework.factors import base as factor_base
 from jq_framework.factors.composite import load_factor
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -149,7 +150,7 @@ def build_production_factors(cfg: dict, syms: list[str] | None = None,
     diag: 可选外带字典，写入基本面覆盖率与降级标注（P1-12 留痕，调用方 surfaced 进结果）。
 
     失败政策与 walk_forward 受控复制段的**有意分歧**（特征语义不变，仅出口不同）：
-    训练侧吞异常由 ic_redline 兜底；服务侧注入失败/覆盖不足 fail-loud（P1-12），
+    训练侧基本面解析异常中断；服务侧注入失败或覆盖不足时停止（P1-12），
     read_only 降级+留痕。数据齐全时两侧装配逐字一致。
     """
     mf = cfg["multifactor"]
@@ -160,6 +161,10 @@ def build_production_factors(cfg: dict, syms: list[str] | None = None,
         diag["industry_neutral"] = False
     factors = [(load_factor(spec), spec.get("weight", 1.0))
                for spec in _production_factor_specs(cfg)]
+
+    universe = resolve_serving_universe(cfg)
+    for factor, _ in factors:
+        factor_base.bind_factor_inputs(factor, universe, read_only=read_only)
 
     # 行业中性化注入（镜像 L694-706）
     if mf.get("industry_neutral", False):

@@ -89,11 +89,8 @@ def neutralize_industry(raw: pd.Series, industry_map: dict[str, str]) -> pd.Seri
     # 最小二乘：residual = y - X @ beta，beta = (X'X)^-1 X'y
     X = np.column_stack([np.ones(len(sub_raw)), dummies.values])
     y = sub_raw.values.astype(float)
-    try:
-        beta, *_ = np.linalg.lstsq(X, y, rcond=None)
-        resid = y - X @ beta
-    except Exception:
-        return raw
+    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+    resid = y - X @ beta
     result = raw.copy().astype(float)
     result[has_ind] = resid
     return result
@@ -110,6 +107,9 @@ class FactorBase(ABC):
     """
     # 因子名，子类覆盖
     name: str = "base"
+    # 运行时输入独立于因子参数，供延迟取数的因子使用。
+    input_universe: str | None = None
+    read_only: bool = False
     # 截面处理方法（可由 params.process_method 覆盖）
     process_method: str = "rank"
     # 去极值分位（可由 params.winsorize_quantile 覆盖）。(0.01, 0.99) = 前后各截 1%
@@ -192,6 +192,7 @@ class FactorBase(ABC):
             calc_value 重算，直接按当前时点日期从序列取值——把"每调仓日×每股票从头算 rolling"
             降为"每窗口每股票算一次全序列、调仓日索引"。None 时走原逐点 calc_value 路径（逐字不变）。
             序列由调用方在窗口边界用 calc_series(完整 df) 预算一次；本方法只读、不改它。
+        空行情、None 和 NaN 跳过。计算与中性化异常向调用方传递。
         """
         raw = {}
         for sym, df in price_dfs.items():
@@ -207,19 +208,10 @@ class FactorBase(ABC):
             else:
                 date = None
             if series_cache is not None and sym in series_cache:
-                s = series_cache[sym]
-                fv = s.get(date) if date is not None else None
-                if fv is not None and not isinstance(fv, float):
-                    fv = float(fv) if not pd.isna(fv) else None
-                if fv is not None and isinstance(fv, float) and np.isnan(fv):
-                    fv = None
+                fv = series_cache[sym].get(date) if date is not None else None
             else:
-                try:
-                    val = self.calc_value(df, symbol=sym, date=date)
-                except Exception:
-                    val = None
-                fv = val
-            if fv is not None and not (isinstance(fv, float) and np.isnan(fv)):
+                fv = self.calc_value(df, symbol=sym, date=date)
+            if fv is not None and not pd.isna(fv):
                 raw[sym] = fv
         if not raw:
             return pd.Series(dtype=float)
@@ -232,3 +224,35 @@ class FactorBase(ABC):
         if method == "zscore":
             return zscore_standardize(s)
         return rank_standardize(s)
+
+
+def bind_factor_inputs(
+    factor: FactorBase, universe: str, *, read_only: bool = False
+) -> None:
+    """给新建的因子传入本次股票池和缓存模式，兼容未声明这些属性的扩展。"""
+    if hasattr(factor, "input_universe"):
+        factor.input_universe = universe
+    if hasattr(factor, "read_only"):
+        factor.read_only = read_only
+
+
+def build_series_cache(
+    factor: FactorBase, prices: dict[str, pd.DataFrame]
+) -> dict[str, pd.Series]:
+    """为走步回测和 IC 构建按股票、日期索引的因子序列。
+
+    只有未提供向量化方法或返回 None 的股票才回退逐点计算。
+    因子计算抛出的异常交由调用方处理。
+    """
+    calculate = getattr(factor, "calc_series", None)
+    if calculate is None:
+        return {}
+    cache = {}
+    for symbol, frame in prices.items():
+        if frame is None or frame.empty:
+            continue
+        indexed = frame.set_index("date") if "date" in frame.columns else frame
+        series = calculate(indexed)
+        if series is not None:
+            cache[symbol] = series
+    return cache

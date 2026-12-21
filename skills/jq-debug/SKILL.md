@@ -30,3 +30,7 @@ python -m jq_framework.examples.run_demo
 ## 复现 PR 检查
 
 按[代码质量指南](../../docs/code-quality.md)核对开发环境，先复现失败的检查，再运行相关单测。pytest 也会收集现有 unittest 用例。排查覆盖率变化时先核对测试范围和统计的源码目录。
+
+## 股票因子缺值
+
+按[因子计算说明](../../docs/scoring.md#缺值和计算失败怎么区分)分别复现逐点计算、向量化和截面排名。确认只读设置已传到延迟取数入口。用 `python -m unittest tests.test_stock_factor_inputs` 验证异常传递和空行情处理。
