@@ -1,6 +1,6 @@
 """分窗报告期货因子的样本外表现、贡献和尾部风险。
 
-用测试段逐因子净值计算收益、夏普和正贡献窗口占比。移除单个因子时
+全样本收益和夏普取自回测引擎，正贡献窗口占比按段内净值计算。移除单个因子时
 保持其余因子权重不变。残差和尾部相关性仅供诊断，不参与决策。
 
 使用 --out 指定新的 CSV 路径。未配置策略和因子时请先检查输入配置。
@@ -46,15 +46,15 @@ _TSMOM_ENS_CARRIER = "tsmom_ens_cta"
 _TSMOM_ENS_FACTORS = ("tsmom_20", "tsmom_60", "tsmom_250", "tsmom_ens")
 
 
-def _window_lift(f_attr: list[dict], key: str) -> tuple[float, float] | None:
-    """测试段内因子虚拟 NAV 的 (累计涨幅, 夏普口径 surrogate)。返回 None 若空。"""
-    if not f_attr or all(key not in r for r in f_attr):
-        return None
-    series = pd.Series([r.get(key, 1.0) for r in f_attr])
-    total = float(series.iloc[-1] / series.iloc[0] - 1.0) if len(series) > 1 else 0.0
-    ret = series.pct_change().dropna()
-    sr = float(ret.mean() / ret.std() * np.sqrt(252)) if len(ret) > 1 and ret.std() > 0 else 0.0
-    return total, sr
+def _window_score(window: pd.DataFrame) -> float:
+    """按原有窗内相邻收盘收益计算正贡献分数，不用于全样本夏普。"""
+    returns = window["nav"].pct_change().dropna()
+    if len(returns) < 2:
+        return 0.0
+    volatility = returns.std()
+    if volatility <= 0:
+        return 0.0
+    return float(returns.mean() / volatility * np.sqrt(252))
 
 
 # 按套件选择残差回归和尾部相关性分析的参照因子。
@@ -257,14 +257,15 @@ def _cards_from_carrier(cfg, strat_name, factors, train_days, test_days, step_da
     rows = []
     series_map: dict = {}
     for fac in factors:
-        wl = [w for w in wins if _window_lift(w["factor_attr_log"], fac) is not None]
-        tot, sr = _window_lift(
-            [r for w in wins for r in w["factor_attr_log"]], fac) or (0.0, 0.0)
-        if not wl:
+        # 窗口净值各自从 1 起算，直接连排会把重置误计为收益。
+        windows = _factor_series_by_window(wins, fac)
+        scores = [_window_score(w) for w in windows if w is not None]
+        if not scores:
             continue
-        win_signs = [1.0 if ((s or 0.0) > 0) else 0.0
-                     for w in wl for t, s in [_window_lift(w["factor_attr_log"], fac)]]
-        pos_ratio = float(np.mean(win_signs)) if win_signs else 0.0
+        stats = res["factor_stats"][fac]
+        tot = stats["total_return"]
+        sr = stats["sharpe"]
+        pos_ratio = float(np.mean([score > 0 for score in scores]))
         # 原单跑治理决策（保留作参考；L1O 增量 IR 列作决策依据，见 health_card）
         # M1 校准到文档口径（keep 需正贡献窗≥2/3）：
         #   sr<=0 或 pos_ratio<1/3            → drop（样本外不成立或符号翻转）
@@ -280,12 +281,12 @@ def _cards_from_carrier(cfg, strat_name, factors, train_days, test_days, step_da
             decision, reason = "keep", f"单跑夏普{sr:+.2f}>0 且 正贡献窗口{pos_ratio:.0%}≥2/3"
         rows.append({
             "factor": fac, "contract": contract, "weight_method": weight_method,
-            "windows": len(wl),
+            "windows": len(scores),
             "oos_total": tot, "oos_sharpe": sr,
             "win_pos_ratio": pos_ratio,
             "single_decision": decision, "single_reason": reason,
         })
-        series_map[fac] = _factor_series_by_window(wins, fac)
+        series_map[fac] = windows
     return rows, series_map
 
 
@@ -377,7 +378,8 @@ def health_card(cfg: dict, train_days: int, test_days: int, step_days: int,
     #    灾难判据：样本外累计 < -30%（超过账户规模近 1/3 的亏损 = 穿仓级）。
     for row in rows:
         if row["oos_total"] < -0.30:
-            row.setdefault("l1o_full_ir", 0.0)
+            row["l1o_full_ir"] = 0.0
+            row["l1o_rest_ir"] = float("nan")
             row["l1o_delta"] = float("nan")
             row["decision"] = "drop"
             row["reason"] = f"单跑样本外累计 {row['oos_total']:+.1%} 穿仓级灾难 → 直接 drop（不进 L1O）"
@@ -385,8 +387,7 @@ def health_card(cfg: dict, train_days: int, test_days: int, step_days: int,
     # 3) L1O 增量 IR：在健康组合上算。全因子等权→逆波动缩放组合 vs 去掉该因子。
     healthy = [f for f in list(series_map.keys())
                if next((r["oos_total"] for r in rows if r["factor"] == f), 0.0) >= -0.30]
-    if not healthy:
-        return pd.DataFrame(rows)
+    # 即使全部被剔除，也要生成诊断列供 CSV 和终端共用。
     combo_series = [series_map[f] for f in healthy]
     # M2：全集反波权重固定，L1O 只清零被删腿的收益贡献（不重归一化、不重算其余腿权重），
     # 故 ΔIR = 干净的组内边际贡献（旧实现重算子集权重 → Δ 混入重配权+噪声腿效应）。
@@ -400,8 +401,8 @@ def health_card(cfg: dict, train_days: int, test_days: int, step_days: int,
     # 4) 综合决策：L1O 增量为主（健康因子），单跑卡作参考
     for row in rows:
         fac = row["factor"]
-        if "decision" in row and row["decision"] == "drop" and "reason" in row and row["reason"].startswith("单跑样本外"):
-            row["l1o_full_ir"] = round(full_ir, 3) if healthy else 0.0
+        if row.get("decision") == "drop":
+            row["l1o_full_ir"] = round(full_ir, 3)
             continue
         li = l1o.get(fac)
         if not li:
