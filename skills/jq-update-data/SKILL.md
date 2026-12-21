@@ -50,3 +50,7 @@ python scripts/snapshot.py freeze --cache-dir data/cache --reason '示例回测�
 ```
 
 冻结会创建快照。记录返回的快照 ID、缓存目录和起止日期。快照只覆盖指定目录，另行核对其它数据源的版本。
+
+## 批量失败复核
+
+按[批量取数说明](../../docs/data.md#股票批量取数失败怎么办)检查本次日志指向的清单。严格快照缺键时先核对快照和配置。失败清单写入失败时检查报告目录权限和磁盘余量。离线验证用 `python -m unittest tests.test_stock_batch_inputs`。
