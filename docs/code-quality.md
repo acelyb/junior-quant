@@ -70,3 +70,7 @@ python -m mypy jq_framework
 1. **已修复首批问题。** [健康卡](../scripts/futures_factor_health.py)在默认因子池为空时返回空表。[缓存扫描](../scripts/scan_cache_coverage.py)使用统一配置，按最早日期检查起点，删除了未执行的占位表达式。四条 F821 已清零。用 `python -m unittest tests.test_diagnostic_scripts` 复查。
 2. **再查异常和复杂函数。** 先核对取数失败是否被当成空数据。拆分[开盘执行](../jq_framework/backtest/execution.py)或[走步循环](../jq_framework/backtest/futures_walk_forward.py)前，固定输入并对比逐日输出和资源占用。
 3. **逐模块扩大检查。** 在改动涉及的模块补类型、文档和边界用例。整文件类型检查通过后再加入 mypy 清单，格式整理独立提交。
+
+### 异常处理进度
+
+[期货回测](backtest.md#期货回测何时停止)已区分必需缓存缺失、取数降级和计算失败。[回归测试](../tests/futures/test_futures_failures.py)覆盖错误传递、部分归因列缺失、单窗与多窗健康卡和引擎的一致性，以及全部因子剔除后的报告输出。另有[展期取数测试](../tests/futures/test_roll_yield_failures.py)检查部分失败、全部失败和缓存保护。后续优先检查股票因子计算和批量取数的失败记录。

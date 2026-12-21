@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +41,8 @@ import pandas as pd
 import yaml
 
 from jq_framework.backtest.walk_forward import _segment_dates, _stats
+from jq_framework.data.fetchers import fetcher
+from jq_framework.data.fetchers import snapshot
 from jq_framework.data.fetchers.fetcher_futures import (
     build_contract_series,
     get_futures_main_continuous,
@@ -50,6 +53,8 @@ from jq_framework.data.fetchers.fetcher_futures import (
 )
 from jq_framework.portfolio.futures_sizing import futures_trade_cost
 from jq_framework.risk.futures_risk import FuturesRiskManager
+
+_LOGGER = logging.getLogger(__name__)
 
 # carry 类策略需注入展期收益率；此处按策略模块/类名识别是否 carry 类
 # TripleFactorStrategy 内部含 CarryStrategy，同样需注入 carry。
@@ -474,22 +479,18 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
                 cm = carry_map[var]
                 dfc = cm[cm["date"] <= dt] if (not cm.empty and "date" in cm.columns) else cm
                 cur.inject_carry(dfc) if hasattr(cur, "inject_carry") else None
-            try:
-                sig = cur.on_bar(bars)
-                raw_dirs[var] = {"long": 1.0, "short": -1.0}.get(sig.direction, 0.0)
-            except Exception:
-                raw_dirs[var] = 0.0
-            # 逐因子归因：通用化——遍历策略 factor_legs 各腿方向分（新增因子自动出卡）
+            # 信号计算失败不能当作主动空仓，否则会改变成交和归因。
+            sig = cur.on_bar(bars)
+            raw_dirs[var] = {"long": 1.0, "short": -1.0}.get(sig.direction, 0.0)
             if attribution and factor_legs:
-                try:
-                    factor_scores[var] = {}
-                    for fk, leg in factor_legs.items():
-                        if hasattr(leg, "set_active_var"):
-                            leg.set_active_var(var)
-                        sig = leg.on_bar(bars)
-                        factor_scores[var][fk] = {"long": 1.0, "short": -1.0}.get(sig.direction, 0.0)
-                except Exception:
-                    factor_scores[var] = {fk: 0.0 for fk in factor_legs}
+                factor_scores[var] = {}
+                for fk, leg in factor_legs.items():
+                    if hasattr(leg, "set_active_var"):
+                        leg.set_active_var(var)
+                    sig = leg.on_bar(bars)
+                    factor_scores[var][fk] = {"long": 1.0, "short": -1.0}.get(
+                        sig.direction, 0.0
+                    )
         if is_rebal:
             budget = risk_budget
             vols_now = {var: (vol[var].get(prev_dt) if vol[var].get(prev_dt) else None)
@@ -585,9 +586,8 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
 def _splice_nav(seg_results: list[dict]) -> dict:
     """把各 test 段结果拼接成全样本外序列（每段 NAV 起点=上一段终值）。
 
-    段内 nav 从 1.0 起累计；拼接时乘上前面所有段的累计乘数 cum，得跨段连续 NAV。
-    基准同法但用自己的累计乘数 cum_bench（零择时锚点独立复利，见函数体口径修正注释）。
-    归因逐段追加（逐品种贡献可跨段求和）；权重/换手/成本/保证金逐段连排。
+    每段净值从 1.0 起算。组合、基准和各归因分量分别乘以自身上一段的累计终值。
+    保留各段原始净值供分窗摘要使用。逐品种贡献、权重、换手、成本及保证金逐段追加。
     返回与单段 `_run_date_loop` 同构的聚合结构。
     """
     out: dict = {
@@ -596,14 +596,22 @@ def _splice_nav(seg_results: list[dict]) -> dict:
         "attribution": None, "weights_log": None, "factor_attr_log": [],
         "nav_final": 1.0,
     }
-    cum = 1.0
-    cum_bench = 1.0
     attribution, weights_log = None, None
     for seg in seg_results:
-        for k in ("nav_series", "bench_series", "port_ret_series",
-                  "turnover_series", "cost_series", "margin_series"):
-            out[k].extend(seg[k])
-        out["factor_attr_log"].extend(seg["factor_attr_log"])
+        # 2026-10-14 修正过基准误乘策略累计净值的问题，会扭曲基准年化和超额。
+        # 每个净值列使用自己的上段终值，保留段内原值供分窗摘要使用。
+        for key in ("nav_series", "bench_series", "factor_attr_log"):
+            combined = out[key]
+            previous = combined[-1] if combined else {}
+            for row in seg[key]:
+                scaled = row.copy()
+                for name in row.keys() - {"date"}:
+                    scaled[name] *= previous.get(name, 1.0)
+                combined.append(scaled)
+        for key in (
+            "port_ret_series", "turnover_series", "cost_series", "margin_series"
+        ):
+            out[key].extend(seg[key])
         if attribution is None:
             attribution = {var: list(v) for var, v in seg["attribution"].items()}
             weights_log = {var: list(v) for var, v in seg["weights_log"].items()}
@@ -612,23 +620,10 @@ def _splice_nav(seg_results: list[dict]) -> dict:
                 attribution[var].extend(lst)
             for var, lst in seg["weights_log"].items():
                 weights_log[var].extend(lst)
-        # 本段 nav/bench 前乘各自累计乘数，得全样本外连续值。
-        # 第一步口径修正（2026-10-14）：基准此前误乘策略的 cum——拼接出的"基准"实为
-        # "策略权益 × 段内基准增长"的混合曲线（段边界跳到策略权益），全样本
-        # bench_ann / excess_annual 失真。基准是独立的零择时锚点，须按自身段终值复利链。
-        seg_navs = [r["nav"] for r in seg["nav_series"]]
-        seg_bench = [r["nav"] for r in seg["bench_series"]]
-        seg_nav_final = seg_navs[-1] if seg_navs else 1.0
-        seg_bench_final = seg_bench[-1] if seg_bench else 1.0
-        for r, v in zip(out["nav_series"][-len(seg_navs):], seg_navs):
-            r["nav"] = cum * v
-        for r, v in zip(out["bench_series"][-len(seg_bench):], seg_bench):
-            r["nav"] = cum_bench * v
-        cum *= seg_nav_final
-        cum_bench *= seg_bench_final
     out["attribution"] = attribution or {}
     out["weights_log"] = weights_log or {}
-    out["nav_final"] = cum
+    navs = out["nav_series"]
+    out["nav_final"] = navs[-1]["nav"] if navs else 1.0
     return out
 
 
@@ -667,13 +662,14 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
 
     rebalance_days: 组合再平衡频率（1=每日）。到调仓日才重算目标权重并计成本，
                     非调仓日沿用上期已执行权重、不计成本。None → 用 config futures.rebalance_days。
-    attribution: 逐因子归因开关（TSMOM/Carry/Reversal 各自虚拟净值）。
-                 逐日簿记翻倍故默认关，--attribution 启停。
+    attribution: 开启后按 factor_legs 记录各因子虚拟净值。
+        factor_stats 按因子名返回全样本统计。缺失的三个预设项保留空字典。
     train_days/test_days/step_days: 显式样本外分窗。三者都给定（或至少 train+test）
         时，用 walk_forward._segment_dates 切窗，各 test 段独立跑后拼接成
         **全样本外 NAV**（每段从纯 test 起点、状态全新——含策略实例逐段重建，
         0c 段首状态重置；train 段只作信号的历史预热，无参数拟合）。
-        缺省（都 None）→ 全轴单段，与历史行为逐字一致。
+        显式分窗时 per_window 包含每个完整测试窗。未分窗时返回空列表。
+    必需缓存缺失时抛出 StrictCacheMiss。策略或归因报错时停止回测。
     read_only: cache-only（X0/carry/rules 命中即读、不拉网不写）。绝对基准与
         复核用——carry 缓存过期走的是 2018 起逐日全量重拉（数小时网络），
         复核跑基准不应触发；数据截至缓存末日（如 2026-09-23）。
@@ -705,9 +701,8 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
         if contract == "built":
             try:
                 df = build_contract_series(var, read_only=read_only)
-            except Exception as e:
-                # 单品种失败降级跳过（B 类），不杀死整个回测；无数据品种在下方汇总可见
-                print(f"[WARN] 期货品种 {var} 自建序列获取失败，跳过: {str(e)[:80]}", flush=True)
+            except fetcher.DataFetchError:
+                _LOGGER.warning("品种 %s 自建序列取数失败，跳过该品种", var)
                 df = None
             # 自建帧（adj_close/adj_return/main_contract/is_roll）归一化为引擎兼容 8 列：
             #   close = adj_close（前复权价），settle = 按 adj_return 累计的价水平（TSMOM
@@ -733,8 +728,8 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
             try:
                 df = get_futures_main_continuous(var, contract="X0",
                                                  read_only=read_only)
-            except Exception as e:
-                print(f"[WARN] 期货品种 {var} 主连获取失败，跳过: {str(e)[:80]}", flush=True)
+            except fetcher.DataFetchError:
+                _LOGGER.warning("品种 %s 主连取数失败，跳过该品种", var)
                 df = None
             contract_source[var] = "X0"
             # 原始连续行情缺少换月标记，按交易日对齐自建序列的标记作为近似。
@@ -747,7 +742,10 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
                         xd = pd.to_datetime(df["date"])
                         roll_masks[var] = pd.Series(
                             xd.isin(roll_dates).to_numpy(), index=xd)
-                except Exception:
+                except (snapshot.StrictCacheMiss, fetcher.DataFetchError):
+                    _LOGGER.warning(
+                        "品种 %s 缺少辅助换月数据，X0 收益不剔除换月日", var
+                    )
                     roll_masks[var] = None
         if df is not None and not df.empty:
             # S3：按 futures.start 截断起点（老品种早于 start 的历史进早窗会放大权重）
@@ -780,24 +778,34 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
         for var in varieties:
             if var not in data:
                 continue
-            try:
-                carry_map[var] = get_roll_yield_series(var, read_only=read_only)
-            except Exception:
-                carry_map[var] = pd.DataFrame()
+            # 无来源品种由取数层显式返回空表，不能把请求失败当作无来源。
+            carry_map[var] = get_roll_yield_series(var, read_only=read_only)
 
-    margin_ratios: dict[str, float] = {}
     try:
         rules = get_futures_rules(read_only=read_only)
-        for var in varieties:
-            r = rules.get(var, {})
-            mr = r.get("margin_ratio")
-            if mr:
-                margin_ratios[var] = mr / 100.0
-    except Exception:
-        pass
-    default_margin = float(cfg.get("futures", {}).get("margin", 0.1))
-    for var in varieties:
-        margin_ratios.setdefault(var, default_margin)
+    except (snapshot.StrictCacheMiss, fetcher.DataFetchError):
+        rules = {}
+    default_margin = float(fut.get("margin", 0.1))
+    margin_ratios: dict[str, float] = {}
+    missing_rules = []
+    for var in data:
+        ratio = rules.get(var, {}).get("margin_ratio")
+        if (
+            isinstance(ratio, (float, int, np.floating, np.integer))
+            and not isinstance(ratio, bool)
+            and np.isfinite(ratio)
+            and ratio > 0
+        ):
+            margin_ratios[var] = ratio / 100.0
+        else:
+            missing_rules.append(var)
+            margin_ratios[var] = default_margin
+    if missing_rules:
+        _LOGGER.warning(
+            "品种 %s 缺少可用交易规则，使用默认保证金比例 %s",
+            ",".join(missing_rules),
+            default_margin,
+        )
 
     risk_cfg = cfg.get("futures", {}).get("risk", {}) or {}
 
@@ -842,7 +850,6 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
                              commission, slippage, weight_method,
                              rebalance_days, attribution, n_vars, roll_masks)
         merged = seg
-        seg_results = [seg]
 
     nav_series = merged["nav_series"]
     bench_series = merged["bench_series"]
@@ -855,7 +862,7 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
 
     # 分窗模式：暴露每测试段逐因子归因（供治理管线算窗口稳定性）
     # + 段级摘要（起止/天数/策略与基准段内终值，第一步绝对绩效基准用）
-    per_window = _per_window_summary(seg_results) if len(seg_results) > 1 else []
+    per_window = _per_window_summary(seg_results)
 
     nav_df = pd.DataFrame(nav_series)
     if nav_df.empty:
@@ -891,28 +898,25 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
         for var in data:
             print(f"  {var:<6}{attr_ret[var]:>12.2%}{attr_vol[var]:>12.2%}")
 
-    # 逐因子归因（--attribution）：TSMOM-only / Carry-only 各自身价（相对无方向全多基准）
+    # 所有因子共用全样本统计，健康卡也直接读取这里的结果。
     factor_stats = None
     if attribution and factor_attr_log:
         f_df = pd.DataFrame(factor_attr_log)
-        try:
-            tm_stats = _stats(f_df[["date", "tsmom"]].rename(columns={"tsmom": "nav"}),
-                              bench_series, False)
-            cy_stats = _stats(f_df[["date", "carry"]].rename(columns={"carry": "nav"}),
-                              bench_series, False)
-            if "reversal" in f_df.columns:
-                rev_stats = _stats(f_df[["date", "reversal"]].rename(columns={"reversal": "nav"}),
-                                   bench_series, False)
-            else:
-                rev_stats = {}
-        except Exception:
-            tm_stats = cy_stats = rev_stats = {}
-        factor_stats = {"tsmom": tm_stats, "carry": cy_stats, "reversal": rev_stats}
+        # 保留历史返回键，并覆盖策略声明的其他因子。
+        factor_stats = {"tsmom": {}, "carry": {}, "reversal": {}}
+        for name in f_df.columns:
+            if name in ("date", "nav"):
+                continue
+            if not np.isfinite(f_df[name]).all():
+                raise ValueError(f"归因序列 {name} 含缺失或非有限净值")
+            series = f_df[["date", name]].rename(columns={name: "nav"})
+            factor_stats[name] = _stats(series, bench_series, False)
         if verbose:
             print("\n" + "=" * 50)
             print("  逐因子归因（TSMOM-only / Carry-only / Reversal-only，相对无方向全多基准）")
             print("=" * 50)
-            for name, s in (("TSMOM", tm_stats), ("Carry", cy_stats), ("Reversal", rev_stats)):
+            for name in ("TSMOM", "Carry", "Reversal"):
+                s = factor_stats[name.lower()]
                 print(f"  {name:<6} 年化={s.get('ann_return','-'):>10}  "
                       f"夏普={s.get('sharpe','-'):>8}  累计={s.get('total_return','-'):>10}"
                       f"  超额/年={s.get('excess_annual','-'):>10}")
