@@ -12,9 +12,13 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
+from concurrent import futures
 import json
+import logging
 import os
 import socket
+import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -34,6 +38,7 @@ except ImportError:  # pragma: no cover - 直接执行本文件时
 # 发起的）在 60s 内必抛异常 → 既有 except 链恢复生效。仅影响失败路径，成功路径行为
 # 与数值逐字不变。walk_forward 必 import 本模块，故所有回测进程自动获得该保护。
 socket.setdefaulttimeout(60)
+_LOGGER = logging.getLogger(__name__)
 
 # akshare import 放在函数内部，避免没装依赖时 import 整个包就崩
 # 这样也能让 fetcher 在缺包时给出清晰提示
@@ -763,9 +768,8 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
       （周末/节假日/停牌）touch 返回缓存不重拉（审计#2/#13，2026-09-24 修）
     - 超过 full_refresh_days / 无缓存 / 检出复权基准漂移：全量重拉（刷新 qfq 基准）
 
-    read_only: True = cache-only 模式（场景级进程并行用）：文件存在则直接读、
-        **绝不拉网、绝不写 parquet、跳过 migrate**。文件缺失才回退拉取（此时该 worker
-        是唯一写者，无并发写竞态）。默认 False=旧行为。设计见 plans/curried-prancing-sketch 点3。
+    read_only: 只读缓存，不联网、不写入、不迁移。缺键时抛出 StrictCacheMiss。
+        非严格只读诊断可用 skip_missing 尝试其他起始日期的缓存，无缓存返回空表。
 
     symbol: 6位股票代码，如 "000001"
     start/end: 日期字符串 YYYY-MM-DD
@@ -798,20 +802,12 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
     if read_only:
         if path.exists():
             return pd.read_parquet(path)
-        # skip_missing=True（只读诊断用）：精确 key 未命中且不允许拉网时，回退到同 symbol 任意
-        # 已有缓存里日期最早、结尾最晚的一档，按 [start,end] 裁剪返回；完全不碰网络。
-        # 用于缓存键 start 敏感导致的不必要 miss（如诊断脚本请求的 start 与文件名不符）。
-        # 找不到可覆盖档 → 返回空 df（该股缺失，跳过），绝不在只读诊断下拉网。
+        # 可缺文件，但解析失败应中止，避免把损坏的缓存误判为无行情。
         if skip_missing:
-            import glob
-            pat = f"{cache_dir}/stock_{symbol}_{adjust}_*.parquet"
-            cands = sorted(glob.glob(pat))
+            candidates = path.parent.glob(f"stock_{symbol}_{adjust}_*.parquet")
             best = None
-            for p in cands:
-                try:
-                    df = pd.read_parquet(p)
-                except Exception:
-                    continue
+            for candidate in sorted(candidates):
+                df = pd.read_parquet(candidate)
                 if df.empty:
                     continue
                 lo = pd.Timestamp(df["date"].min())
@@ -1298,23 +1294,30 @@ def _classify_fetch_error(e: Exception) -> str:
     return "fetch_error"
 
 
-def _write_failure_manifest(kind: str, failures: list[tuple[str, str, str]]) -> str | None:
-    """失败清单落盘（带分类），返回文件路径字符串；落盘失败返回 None。"""
-    from datetime import datetime as _dt
+def _write_failure_manifest(
+    kind: str, failures: Iterable[tuple[str, str, str]]
+) -> str | None:
+    """全部写完后发布清单，写入失败时返回 None。"""
+    folder = Path("reports")
     try:
-        Path("reports").mkdir(exist_ok=True)
-        mf_path = Path("reports") / f"fetch_failures_{kind}_{_dt.now():%Y%m%d_%H%M%S}.txt"
-        mf_path.write_text(
-            "\n".join(f"{sym}\t{cls}\t{err}" for sym, err, cls in failures),
-            encoding="utf-8")
-        return str(mf_path)
+        folder.mkdir(exist_ok=True)
+        prefix = f"fetch_failures_{kind}_{datetime.now():%Y%m%d_%H%M%S}_"
+        with tempfile.TemporaryDirectory(dir=folder, prefix=prefix) as tmp:
+            target = folder / f"{Path(tmp).name}.txt"
+            pending = Path(tmp) / "pending"
+            with pending.open("w", encoding="utf-8") as report:
+                for symbol, reason, category in failures:
+                    report.write(f"{symbol}\t{category}\t{reason}\n")
+            pending.replace(target)
+        return str(target)
     except OSError:
         return None
 
 
 def _check_batch_coverage(kind: str, out: dict, failures: list[tuple[str, str, str]],
                           cfg: dict, prewarm_cmd: str,
-                          exempt: bool = False, progress: bool = True) -> None:
+                          exempt: bool = False, progress: bool = True,
+                          manifest: str | None = None) -> None:
     """批量覆盖率红线（Phase 6）：成功数/请求数 < data.min_batch_coverage → raise。
 
     静默缩池是比崩溃更糟的失败——池子悄悄变小，结果看似正常实则不可采信。
@@ -1325,24 +1328,94 @@ def _check_batch_coverage(kind: str, out: dict, failures: list[tuple[str, str, s
     if n == 0:
         return
     guard_fails = [s for s, _e, cls in failures if cls == "merge_guard"]
-    if guard_fails and progress:
-        print(f"[WARN] {kind}批量出现 {len(guard_fails)} 只合并守卫失败"
-              f"（系统性数据问题，非网络抖动）: {','.join(guard_fails[:10])}"
-              + ("..." if len(guard_fails) > 10 else "")
-              + "；逐只运行 python scripts/cache_reconcile.py --key <缓存键> 诊断",
-              flush=True)
+    if guard_fails:
+        examples = ",".join(guard_fails[:10])
+        message = (
+            f"{kind}批量出现 {len(guard_fails)} 只合并守卫失败，"
+            f"涉及 {examples}。请逐只运行 "
+            "python scripts/cache_reconcile.py --key <缓存键> 诊断"
+        )
+        if progress:
+            print(f"[WARN] {message}", flush=True)
+        else:
+            _LOGGER.warning("%s", message)
     ok_n = sum(1 for df in out.values() if df is not None and not df.empty)
     cov = ok_n / n
     threshold = float(cfg.get("min_batch_coverage", 0.95))
     if exempt or threshold <= 0 or cov >= threshold:
         return
-    # 清单文件名用英文 kind（_write_failure_manifest 的落盘名），报错指引里的
-    # glob 必须与真实文件名一致，否则照指引找文件是死路。
-    mk = {"日线": "daily", "分钟": "minute", "期货": "futures"}.get(kind, kind)
+    detail = f"失败明细见 {manifest}" if manifest else "失败清单写入失败"
+    if not failures:
+        detail = "请核对行情有效日期和请求范围"
     raise DataFetchError(
         f"{kind}数据覆盖不足: {ok_n}/{n}={cov:.1%} < 红线 {threshold:.0%}"
         f"（data.min_batch_coverage），结果不可采信。修复：运行 {prewarm_cmd} "
-        f"预热后重跑；失败明细见 reports/fetch_failures_{mk}_*.txt")
+        f"预热后重跑；{detail}"
+    )
+
+
+def _collect_stock_batch(
+    symbols: list[str],
+    load: Callable[[str], pd.DataFrame],
+    *,
+    kind: str,
+    workers: int,
+    cfg: dict,
+    progress: bool,
+    prewarm_cmd: str,
+    exempt: bool = False,
+) -> dict[str, pd.DataFrame]:
+    """收集股票行情，按请求顺序返回，只有取数失败和空表参与降级。
+
+    缺失必需缓存、解析错误和其他未预期异常直接传给调用方。
+    """
+    label = {"daily": "日线", "minute": "分钟"}[kind]
+    rows: dict[str, pd.DataFrame] = {}
+    failures: list[tuple[str, str, str]] = []
+    manifest = None
+    complete = False
+    with futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        tasks = {pool.submit(load, symbol): symbol for symbol in symbols}
+        try:
+            for done, task in enumerate(futures.as_completed(tasks), 1):
+                symbol = tasks[task]
+                try:
+                    frame = task.result()
+                except _snapshot.StrictCacheMiss as error:
+                    failures.append(
+                        (symbol, type(error).__name__, "cache_missing")
+                    )
+                    raise
+                except DataFetchError as error:
+                    # 供应商异常正文可能包含请求参数，只保留类型和分类。
+                    category = _classify_fetch_error(error)
+                    failures.append((symbol, type(error).__name__, category))
+                    frame = pd.DataFrame()
+                else:
+                    if frame.empty:
+                        failures.append((symbol, "无行情记录", "empty_result"))
+                rows[symbol] = frame
+                if progress and (done % 100 == 0 or done == len(symbols)):
+                    print(f"  [{done}/{len(symbols)}] 已处理...")
+            complete = True
+        finally:
+            if not complete:
+                for task in tasks:
+                    task.cancel()
+            if failures:
+                manifest = _write_failure_manifest(kind, sorted(failures))
+                _LOGGER.warning(
+                    "%s批量取数发现 %d/%d 只缺失，%s。%s",
+                    label, len(failures), len(symbols),
+                    "按空表计入覆盖率" if complete else "本批中止",
+                    manifest or "失败清单写入失败",
+                )
+
+    _check_batch_coverage(
+        label, rows, failures, cfg, prewarm_cmd,
+        exempt=exempt, progress=progress, manifest=manifest,
+    )
+    return {symbol: rows[symbol] for symbol in symbols}
 
 
 def get_batch_daily(symbols: list[str], start: str = "2020-01-01",
@@ -1352,60 +1425,29 @@ def get_batch_daily(symbols: list[str], start: str = "2020-01-01",
     批量拉取多只股票日线，返回 {symbol: DataFrame}。
 
     并发拉取（线程池，受 fetch_workers 限制，防 akshare/新浪源限流）。
-    对失败的单只做容错（返回空 df），不因个别失败中断整体。
-    依赖 get_stock_daily 的本地缓存 + 增量更新，二次运行会很快。
-
-    read_only: True = cache-only（透传给 get_stock_daily，并跳过 _migrate_legacy_cache 的
-        os.rename 以消除并发写竞态）。主进程预热后 worker 用此模式，详见 plans 点3。
+    取数失败时保留空表并检查覆盖率。严格快照缺键或解析错误直接抛出。
+    read_only 禁止更新缓存。非严格只读诊断可用 skip_missing 允许缺键。
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     cfg = _load_config()
     cache_dir = cfg.get("cache_dir", "data/cache")
-    workers = max(1, int(cfg.get("fetch_workers", 8)))
 
-    out = {}
-    n = len(symbols)
-    done = 0
-    # 审计#15（2026-09-24）：失败清单落盘——原实现失败单只静默返回空 df，一次网络抖动
-    # 让部分股从选股池/基准消失、重跑结果即变且无据可查。现收集失败明细（带三分类）写
-    # reports/fetch_failures_daily_<时间戳>.txt；Phase 6 追加覆盖率红线：失败超阈值
-    # 不再静默缩池，直接 raise（报错含预热命令）。
-    failures: list[tuple[str, str, str]] = []
-
-    def _one(sym: str) -> tuple[str, pd.DataFrame]:
-        # 严格 cache-only（P1-4）下跳过旧缓存键迁移的 os.rename（快照目录不可写）
+    def load(symbol: str) -> pd.DataFrame:
         if not read_only and not cfg.get("strict_cache"):
-            _migrate_legacy_cache(cache_dir, sym, adjust, start)
-        try:
-            return sym, get_stock_daily(sym, start=start, adjust=adjust,
-                                        read_only=read_only, skip_missing=skip_missing)
-        except Exception as e:
-            if progress:
-                print(f"  {sym} 失败: {str(e)[:60]}")
-            # CPython list.append 原子，线程安全
-            failures.append((sym, str(e)[:200], _classify_fetch_error(e)))
-            return sym, pd.DataFrame()
+            _migrate_legacy_cache(cache_dir, symbol, adjust, start)
+        return get_stock_daily(
+            symbol, start=start, adjust=adjust,
+            read_only=read_only, skip_missing=skip_missing,
+        )
 
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futures = {ex.submit(_one, sym): sym for sym in symbols}
-        for fut in as_completed(futures):
-            sym, df = fut.result()
-            out[sym] = df
-            done += 1
-            if progress and (done % 100 == 0 or done == n):
-                print(f"  [{done}/{n}] 已处理...")
-
-    if failures:
-        mf = _write_failure_manifest("daily", failures)
-        if progress:
-            print(f"[WARN] {len(failures)}/{n} 只拉取失败（已从池中剔除）→ 明细 {mf or '落盘失败'}；"
-                  f"重跑可恢复，勿在失败清单非空时采信当日结果", flush=True)
-    _check_batch_coverage("日线", out, failures, cfg,
-                          f"python scripts/prewarm_cache.py --daily --start {start} --adjust '{adjust}'",
-                          exempt=skip_missing, progress=progress)
-    # 按输入顺序返回，避免线程完成顺序改变下游样本行序和浮点累积结果。
-    return {sym: out[sym] for sym in symbols}
+    return _collect_stock_batch(
+        symbols, load, kind="daily", cfg=cfg, progress=progress,
+        workers=max(1, int(cfg.get("fetch_workers", 8))),
+        prewarm_cmd=(
+            f"python scripts/prewarm_cache.py --daily --start {start} "
+            f"--adjust '{adjust}'"
+        ),
+        exempt=read_only and skip_missing and not cfg.get("strict_cache"),
+    )
 
 
 def get_index_daily(symbols: list[str], price_dfs: dict[str, pd.DataFrame],

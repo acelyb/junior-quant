@@ -751,13 +751,15 @@ def get_batch_futures_daily(symbols: list[str], progress: bool = True,
             if progress and (done % 10 == 0 or done == n):
                 print(f"  [{done}/{n}] 已处理...")
     # 覆盖率红线与日线/分钟同等待遇（复审 A-P2-7）：静默缩池比崩溃更糟。
+    mf = None
     if failures:
         mf = _write_failure_manifest("futures", failures)
         if progress:
             print(f"[WARN] {len(failures)}/{n} 品种拉取失败（已从池中剔除）→ 明细 {mf or '落盘失败'}",
                   flush=True)
     _check_batch_coverage("期货", out, failures, cfg,
-                          "python scripts/prewarm_cache.py --futures", progress=progress)
+                          "python scripts/prewarm_cache.py --futures",
+                          progress=progress, manifest=mf)
     # 键序确定性（2026-10-13，已知口径偏差 §10）：返回按输入 symbols 序重排
     # （与 fetcher.get_batch_daily 同修，切断完成序随机键序）。
     return {sym: out[sym] for sym in symbols}

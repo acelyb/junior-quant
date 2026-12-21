@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 
 import pandas as pd
@@ -28,9 +29,7 @@ from .fetcher import (
     _revisions_allowed,
     _record_bridge,
     _record_revisions,
-    _classify_fetch_error,
-    _write_failure_manifest,
-    _check_batch_coverage,
+    _collect_stock_batch,
     DataFetchError,
     _load_config,
     _cache_path,
@@ -133,7 +132,7 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
     设 >1 年实际永不触发）。
 
     read_only: True = cache-only（场景级进程并行用）：命中即读、绝不拉网绝不写；
-        未命中回退拉取（此时该 worker 是唯一写者，无并发写竞态）。默认 False。
+        未命中抛出 StrictCacheMiss。默认 False。
 
     _net_lock/_last_call/_min_interval: 批量级限流节流器（仅 get_batch_minute 传入）。
         网络调用经锁串行化并强制最小间隔，防多线程突发触发新浪限流。默认 None=不节流
@@ -236,15 +235,12 @@ def get_batch_minute(symbols: list[str], freq: str = "5", adjust: str = "qfq",
     """批量拉取多只股票分钟数据，返回 {symbol: DataFrame}。
 
     并发拉取（线程池，受 minute_fetch_workers 限制，默认 4——比日线 8 严，分钟源限流更敏感）。
-    对失败的单只做容错（返回空 df），不因个别失败中断整体。同 get_batch_daily 范式。
+    取数失败时保留空表并检查覆盖率。只读缺键或解析错误直接抛出。
 
     限流防护（新浪分钟源对连续拉取敏感）：网络调用经全局锁 + 最小间隔节流（默认 0.3s/次），
     使实际请求速率 ≤ 1/0.3≈3.3 次/s，远低于触发限流的突发阈值。read_only 命中缓存时不占节流
     （纯本地读，无需限速）。节流是批量级的，单只 get_stock_minute 调用不受影响。
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    import threading
-
     cfg = _load_config()
     workers = max(1, int(cfg.get("minute_fetch_workers", 4)))
     min_interval = float(cfg.get("minute_min_interval", 0.3))  # 网络调用最小间隔(秒)
@@ -253,39 +249,18 @@ def get_batch_minute(symbols: list[str], freq: str = "5", adjust: str = "qfq",
     _net_lock = threading.Lock()
     _last_call = [0.0]  # 上次网络调用时间戳（mutable 容器供闭包改写）
 
-    out = {}
-    n = len(symbols)
-    done = 0
-    failures: list[tuple[str, str, str]] = []
+    def load(symbol: str) -> pd.DataFrame:
+        return get_stock_minute(
+            symbol, freq=freq, adjust=adjust, read_only=read_only,
+            _net_lock=_net_lock, _last_call=_last_call,
+            _min_interval=min_interval,
+        )
 
-    def _one(sym: str) -> tuple[str, pd.DataFrame]:
-        try:
-            return sym, get_stock_minute(
-                sym, freq=freq, adjust=adjust, read_only=read_only,
-                _net_lock=_net_lock, _last_call=_last_call, _min_interval=min_interval)
-        except Exception as e:
-            if progress:
-                print(f"  {sym} 失败: {str(e)[:60]}")
-            failures.append((sym, str(e)[:200], _classify_fetch_error(e)))
-            return sym, pd.DataFrame()
-
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futures = {ex.submit(_one, sym): sym for sym in symbols}
-        for fut in as_completed(futures):
-            sym, df = fut.result()
-            out[sym] = df
-            done += 1
-            if progress and (done % 100 == 0 or done == n):
-                print(f"  [{done}/{n}] 已处理...")
-    if failures:
-        mf = _write_failure_manifest("minute", failures)
-        if progress:
-            print(f"[WARN] 分钟 {len(failures)}/{n} 只拉取失败（盘中过滤对这些标的"
-                  f"静默放行）→ 明细 {mf or '落盘失败'}", flush=True)
-    # Phase 6 覆盖率红线：分钟批量失败超阈值 → 盘中过滤层大面积失效，结果不可采信
-    _check_batch_coverage("分钟", out, failures, cfg,
-                          f"python scripts/prewarm_cache.py --minute --minute-freq {freq} --minute-adjust '{adjust}'",
-                          progress=progress)
-    # 键序确定性（2026-10-13，已知口径偏差 §10）：返回按输入 symbols 序重排
-    # （与 fetcher.get_batch_daily 同修，切断完成序随机键序）。
-    return {sym: out[sym] for sym in symbols}
+    return _collect_stock_batch(
+        symbols, load, kind="minute", workers=workers, cfg=cfg,
+        progress=progress,
+        prewarm_cmd=(
+            "python scripts/prewarm_cache.py --minute "
+            f"--minute-freq {freq} --minute-adjust '{adjust}'"
+        ),
+    )

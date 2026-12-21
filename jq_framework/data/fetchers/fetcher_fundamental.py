@@ -13,6 +13,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 import hashlib
+import logging
 from pathlib import Path
 import sqlite3
 
@@ -26,6 +27,8 @@ except ImportError:  # 脚本直跑（无包上下文）
     from snapshot import _snapshot  # type: ignore
 
 from .fetcher import _cache_path, _need_refresh, _load_config, _atomic_write_parquet, DataFetchError
+
+_LOGGER = logging.getLogger(__name__)
 
 
 # ============ 工具 ============
@@ -190,7 +193,8 @@ def build_fundamental_data(symbols: list[str], progress: bool = True,
        —— 确保某交易日只能看到 <= 当日已公告的财报，这就是防未来函数的落点
     3. 财务字段在非公告日为 NaN → ffill 用最近一次公告值填充
 
-    并发拉取（ThreadPoolExecutor，受 config.fetch_workers 限制），单只失败返回空 df 不中断。
+    并发受 fetch_workers 限制。默认缺组件或取数失败时告警并返回该股空表。
+    文件解析或合并异常向上传递。
 
     read_only: True = cache-only（透传 get_valuation/get_financial_indicator）。
         主进程预热后 worker 用此模式，杜绝并发写 parquet 竞态。见 plans 点3。
@@ -262,11 +266,13 @@ def build_fundamental_data(symbols: list[str], progress: bool = True,
                 for col in ("roe", "rev_yoy", "netprofit_yoy"):
                     merged[col] = float("nan")
             return sym, merged
-        except Exception as e:
+        except (DataFetchError, _snapshot.StrictCacheMiss) as error:
             if allow_partial_cache or indicator_snapshot is not None:
                 raise
-            if progress:
-                print(f"  {sym} 基本面失败: {str(e)[:60]}")
+            _LOGGER.warning(
+                "%s 基本面取数失败（%s），该股返回空表",
+                sym, type(error).__name__,
+            )
             return sym, pd.DataFrame()
 
     with ThreadPoolExecutor(max_workers=workers) as ex:

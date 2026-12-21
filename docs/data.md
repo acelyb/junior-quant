@@ -37,7 +37,7 @@ flowchart TD
 
 **为什么换起点会缺数据**　键为 `stock_{symbol}_{adjust}_{start}`。结束日期不在键里，便于追加新行情。换了起点就会找另一个文件。精确命中时只读入口可以返回整张表，做历史预测还要按截止日裁剪。
 
-- `read_only=True` 缺少精确键时通常抛错。显式设置 `skip_missing=True` 后，非严格模式可选同代码、同复权方式下起点较早的文件，再按区间裁剪。没有可用文件时返回空表。
+- `read_only=True` 缺少精确键时通常抛错。显式设置 `skip_missing=True` 后，非严格模式可选同代码、同复权方式下起点较早的文件，再按区间裁剪。没有可用文件时返回空表。候选文件损坏时停止，先修复文件。
 - 活动缓存更新时，先判断能否追加。复权价格可能因分红等原因整体变动，`_bridge_adjusted_increment` 用重叠行情核对能否衔接。原始未复权数据有独立的追加检查。排查差异时同时查看修订记录和实际数据源。
 - 批量取数会收集失败记录并检查覆盖率。股票有文件、文件非空、最新报价为目标日，是三个不同的检查。新增数据源还需处理[限流和重试](../jq_framework/data/fetchers/_ratelimit.py)。
 
@@ -52,6 +52,25 @@ flowchart TD
 两个边界可能来自不同文件。即使都达标，也不能证明区间内没有断档。回测前仍需按实际起点和复权方式[检查指定缓存键](../skills/jq-update-data/SKILL.md#先检查覆盖)。
 
 配置还有两个常用的环境覆盖项。`QUANT_CACHE_DIR` 指定取数使用的缓存目录，`QUANT_STRICT_CACHE=1` 开启严格缓存模式。用相同的 YAML 复跑却缺数据时，同时检查这两个值。
+
+## 股票批量取数失败怎么办
+
+[日线](../jq_framework/data/fetchers/fetcher.py)和[分钟线](../jq_framework/data/fetchers/fetcher_minute.py)按请求顺序返回。先看异常类型，再决定是否能继续。
+
+| 现象 | 处理 |
+|---|---|
+| 必需缓存抛出 `StrictCacheMiss` | 记录 `cache_missing` 并停止。核对快照、日期和复权键，不用覆盖率豁免缺键 |
+| 数据源抛出 `DataFetchError` | 记录 `fetch_error` 或 `merge_guard`，该股按空表计入覆盖率 |
+| 返回空表 | 记录 `empty_result`，核对日期范围和该股是否有交易记录 |
+| 文件读坏、字段错误等其他异常 | 保留原异常并停止，先检查输入和调用代码 |
+
+覆盖率按非空股票数除以请求的不同股票数计算，低于 `data.min_batch_coverage` 时停止，默认 95%。阈值不大于零时关闭比例检查。仅非严格日线诊断可显式使用 `read_only=True, skip_missing=True` 检查缺口，不能据此认定覆盖完整。
+
+失败清单位于 `reports/fetch_failures_daily_*.txt` 或 `reports/fetch_failures_minute_*.txt`，每批单独生成。每行依次为股票代码、分类和错误类型或空表说明。清单写完才发布。关闭进度仍会收到警告。遇到 `merge_guard` 时，按日志提示检查缓存合并冲突。
+
+批次中止时，清单只含此前已收集的失败和触发中止的必需缓存缺失。解析或代码错误直接看原异常。如果中止前没有可记录的失败，就不会生成清单。
+
+基本面单独处理。默认单股缺缓存抛出 `StrictCacheMiss` 或取数抛出 `DataFetchError` 时，告警并返回该股空表。显式允许部分缓存时仍保留可用组件。文件解析和合并错误会传给 IC 和回测调用方。
 
 ## 历史数据怎样保持可复验
 
