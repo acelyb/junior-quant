@@ -149,6 +149,8 @@ class RiskManager:
           - 止盈锁利润：peak_pnl>=trail_activate(高激活线) 且 cur<=peak-trail_pct → take_profit
           - 破位清死钱：peak_pnl>=sl_trail_activate 且 cur<=peak-sl_trail_pct(默认0即回撤转亏) → stop_loss
         """
+        if pd.isna(open_price):
+            return None
         cur_pnl = open_price / entry_price - 1
         # 1a) 止盈侧 trail：锁大利润回吐（需先赚够 trail_activate）
         if self.trail_pct is not None:
