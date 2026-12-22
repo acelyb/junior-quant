@@ -76,3 +76,5 @@ python -m mypy jq_framework
 [期货回测](backtest.md#期货回测何时停止)已区分必需缓存缺失、取数降级和计算失败。[回归测试](../tests/futures/test_futures_failures.py)覆盖错误传递、部分归因列缺失、单窗与多窗健康卡和引擎的一致性，以及全部因子剔除后的报告输出。另有[展期取数测试](../tests/futures/test_roll_yield_failures.py)检查部分失败、全部失败和缓存保护。
 
 [股票因子](scoring.md#缺值和计算失败怎么区分)已区分预热缺值和计算失败。[批量行情](data.md#股票批量取数失败怎么办)保留失败分类与独立清单。用 `python -m unittest tests.test_stock_factor_inputs tests.test_stock_batch_inputs` 离线验证。
+
+[历史信号对账](signals.md#如何核对历史信号)用信号日关联开盘后持仓。用 `python -m unittest tests.test_signal_evidence tests.test_ml_history_gate tests.test_stock_open` 离线检查拒单空仓、缺报价留仓和缺执行记录。
