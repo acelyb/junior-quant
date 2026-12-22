@@ -3,19 +3,21 @@
 全样本收益和夏普取自回测引擎，正贡献窗口占比按段内净值计算。移除单个因子时
 保持其余因子权重不变。残差和尾部相关性仅供诊断，不参与决策。
 
-使用 --out 指定新的 CSV 路径。未配置策略和因子时请先检查输入配置。
+使用 --out 指定新 CSV 路径，已有报告会拒绝覆盖。
+未配置策略和因子时请先检查输入配置。
 """
 from __future__ import annotations
 
-import sys
+import argparse
+from datetime import datetime
+import os
 from pathlib import Path
+import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT)) if str(ROOT) not in sys.path else None
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-import argparse
-from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -447,7 +449,18 @@ def health_card(cfg: dict, train_days: int, test_days: int, step_days: int,
     return pd.DataFrame(rows)
 
 
-def main():
+def _write_report(df: pd.DataFrame, out: Path) -> None:
+    """Publish a complete CSV only if the destination is still unused."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as directory:
+        # Keep the filename so pandas infers compression from the same suffix.
+        staged = Path(directory) / out.name
+        df.to_csv(staged, index=False)
+        os.link(staged, out)
+
+
+def main() -> None:
+    """Generate a health card without overwriting earlier reports."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=None)
     parser.add_argument("--contract", default=None, choices=["X0", "built"],
@@ -458,14 +471,25 @@ def main():
                         help="因子套件：governance=因子全集治理卡（默认）| "
                              "tsmom_ens=lookback 参数曲面（20/60/250 单点+集成四卡）")
     parser.add_argument("--read-only", action="store_true",
-                        help="cache-only 不拉网不写缓存（复核跑法）")
+                        help="只读取本地缓存，仍会生成健康卡报告")
     parser.add_argument("--train-days", type=int, default=504)
     parser.add_argument("--test-days", type=int, default=126)
     parser.add_argument("--step-days", type=int, default=126)
-    parser.add_argument("--out", default=None)
+    parser.add_argument(
+        "--out", type=Path, help="新报告路径，已有文件将拒绝覆盖"
+    )
     args = parser.parse_args()
 
+    filename = "futures_factor_health.csv"
+    if args.suite == _SUITE_TSMOM_ENS:
+        filename = "futures_tsmom_ensemble_health.csv"
+    out = args.out or Path("research") / filename
+    conflict = f"报告路径已存在，拒绝覆盖 {out}。请用 --out 指定新文件。"
     cfg = load_config(args.config)
+    factors, _ = _factor_pool(cfg)
+    if (args.suite == _SUITE_TSMOM_ENS or factors) and os.path.lexists(out):
+        parser.error(conflict)
+
     # 第零步契约激活：--contract 缺省读 config futures.contract（缺省 X0）
     contract = resolve_contract(cfg, args.contract)
     df = health_card(cfg, args.train_days, args.test_days, args.step_days,
@@ -474,11 +498,10 @@ def main():
     if df.empty:
         print("无健康卡产出")
         return
-    out = args.out or (
-        "research/futures_tsmom_ensemble_health.csv"
-        if args.suite == _SUITE_TSMOM_ENS else "research/futures_factor_health.csv")
-    Path(out).parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(out, index=False)
+    try:
+        _write_report(df, out)
+    except FileExistsError:
+        parser.error(conflict)
 
     print(f"\n{'='*70}\n  期货因子健康卡（样本外分窗，{datetime.now():%Y-%m-%d %H:%M}）\n{'='*70}")
     print(f"  {'因子':<8}{'窗口':>5}{'OOS累计':>10}{'OOS夏普':>9}  {'L1O组内IR':>10}{'ΔIR':>7}  "
