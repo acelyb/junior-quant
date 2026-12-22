@@ -54,6 +54,14 @@ class StockOpenTest(unittest.TestCase):
         survivor = (original + reinvest) / (1 - stop_fee)
         self.assertAlmostEqual(post.at[dates[4], "B"], survivor)
         self.assertAlmostEqual((1 - survivor) * (1 - stop_fee), 1 - 2 * original)
+        # B has no return leg that day but is still in the post-open book.
+        books = {
+            row["date"]: row["weights"]
+            for row in run["attribution_log"]["rebalance_executions"]
+        }
+        self.assertIn("B", books[dates[5]])
+        self.assertIn("D", books[dates[5]])
+        self.assertTrue(pd.isna(post.at[dates[5], "B"]))
         # B still occupies capital on the day D is bought. On the following
         # open B earns the overnight leg before it sells, with no intraday leg.
         d_buy = (1 - survivor) / 1.001

@@ -50,6 +50,13 @@ class CashWindowTest(unittest.TestCase):
                     result = wf.run_walk_forward(cfg, train_days=2, test_days=5, step_days=5, verbose=False,
                                                  attribution=True, rebalance_counter_at_refit=counter)
                     self.assertEqual(signals[:3], [dates[2], dates[6], dates[next_signal]])
+                    if not layered:
+                        tape = result["attribution_log"]
+                        books = tape["rebalance_executions"]
+                        opening = [r for r in books if r["date"] == dates[7]]
+                        self.assertEqual(len(opening), 1)
+                        self.assertEqual(opening[0]["signal_date"], dates[6])
+                        self.assertEqual(list(opening[0]["weights"]), ["B"])
                     legs = result["attribution_log"]["daily_returns"]
                     intraday = [leg for leg in legs if leg["date"] == dates[7] and leg["phase"] == "intraday"]
                     self.assertEqual([leg["symbol"] for leg in intraday], ["B"])
