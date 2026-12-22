@@ -47,13 +47,15 @@ class StockOpenTest(unittest.TestCase):
         self.assertEqual(events, [("A", dates[4], "stop_loss"), ("B", dates[6], "passive")])
         legs = pd.DataFrame(run["attribution_log"]["daily_returns"])
         post = legs[legs.phase == "intraday"].pivot(index="date", columns="symbol", values="weight")
-        first_fee = 2 / 3 * .001
-        original = (1 / 3) / (1 - first_fee)
-        reinvest = original * (1 - .003) / (1 + .001)
-        stop_fee = original * .003 + reinvest * .001
-        survivor = (original + reinvest) / (1 - stop_fee)
-        self.assertAlmostEqual(post.at[dates[4], "B"], survivor)
-        self.assertAlmostEqual((1 - survivor) * (1 - stop_fee), 1 - 2 * original)
+        # Start with 300. A and B cost 100 each, C is rejected. The sale
+        # at 94 can only reinvest its actual proceeds, leaving cash intact.
+        cash = 300 - 200 * 1.001
+        reinvested = 94 * 0.997 / 1.001
+        remaining_nav = cash + 100 + reinvested
+        survivor = (100 + reinvested) / remaining_nav
+        self.assertAlmostEqual(post.at[dates[4], "B"], survivor, delta=1e-14)
+        cash_after = (1 - post.at[dates[4], "B"]) * remaining_nav
+        self.assertAlmostEqual(cash_after, cash, delta=1e-12)
         # B has no return leg that day but is still in the post-open book.
         books = {
             row["date"]: row["weights"]

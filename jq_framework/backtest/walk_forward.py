@@ -49,7 +49,12 @@ from jq_framework.backtest.limits import is_tradeable
 from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
 from jq_framework.backtest.rebalance import rebalance_due, rebalance_interval
 from jq_framework.backtest.performance import closing_nav_stats, print_performance
-from jq_framework.backtest.execution import execute_stock_open, execution_returns, vol_relative_weights
+from jq_framework.backtest.execution import (
+    execute_stock_open,
+    execution_returns,
+    revalue_stock_book,
+    vol_relative_weights,
+)
 
 # 训练段 IC 计算的并行化：各因子 IC 互相独立，多进程并行（线程因 GIL 在纯 Python
 # 的逐日×逐股循环上不释放，实测反而更慢）。fork 模式下子进程继承父内存，
@@ -1552,7 +1557,10 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
 
     def liquidate_day(date, window):
         nonlocal liquidation_weights, total_cost, rejected_sells
-        overnight, legs = execution_returns(liquidation_weights, {}, date, valid)
+        overnight, legs = execution_returns(
+            liquidation_weights, {}, date, valid,
+            carry_missing=not layers_enabled,
+        )
         open_values = liquidation_weights.copy()
         for leg in legs:
             open_values[leg["symbol"]] *= 1 + leg["ret"]
@@ -1579,7 +1587,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         total_cost += day_cost
         net_open = (1 + overnight) * (1 - day_cost)
         post = {s: value / net_open for s, value in open_values.items()}
-        intraday, day_legs = execution_returns({}, post, date, valid)
+        intraday, day_legs = execution_returns(
+            {}, post, date, valid, carry_missing=not layers_enabled
+        )
         for leg in day_legs:
             post[leg["symbol"]] *= 1 + leg["ret"]
         liquidation_weights = {s: value / (1 + intraday) for s, value in post.items()}
@@ -1930,10 +1940,14 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             continue
         w_nav_start = nav
         for date, marked in active_dates(test_dates, wi):
-            # Snapshot positions before open execution.  They earn the
-            # close-to-open return even if a stop or rebalance sells them at
-            # today's open.
-            pre_trade_holdings = holdings
+            # Overnight exposure belongs to the previous close. Orders and
+            # fees use the resulting opening NAV, before any shares change.
+            overnight, night_legs = execution_returns(
+                holdings, {}, date, valid, carry_missing=True
+            )
+            pre_trade_holdings = revalue_stock_book(
+                holdings, overnight, night_legs
+            )
             members = selection_timeline[pd.Timestamp(date).normalize()] if selection_timeline is not None else None
             new_weights = None
             if pending_trade is not None:
@@ -1993,8 +2007,12 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                         exit_events.append({"symbol": symbol, "sell_date": date, "reason": reason,
                                             "sell_price": price, "pnl": pnl})
             if not marked:
-                port_ret, legs = execution_returns(pre_trade_holdings, holdings, date, valid)
-                mark_day(date, wi, port_ret, day_cost, legs)
+                intraday, day_legs = execution_returns(
+                    {}, holdings, date, valid, carry_missing=True
+                )
+                holdings = revalue_stock_book(holdings, intraday, day_legs)
+                port_ret = (1.0 + overnight) * (1.0 + intraday) - 1.0
+                mark_day(date, wi, port_ret, day_cost, night_legs + day_legs)
             # (d) 收盘产生信号（按交易日计时，默认空仓立即重算）
             if (retry_when_empty and not holdings) or rebalance_due(session_index[date], last_signal_session, rebalance_days):
                 current = {s: df[df["date"] <= date] for s, df in valid.items()

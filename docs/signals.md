@@ -89,7 +89,7 @@ python scripts/audit_ml_signal_contract.py \
 |---|---|---|
 | 名单 | `target_match` | 只比较股票集合。不同先看增减名单和 `factor_data_diag` |
 | 委托 | `max_abs_submitted_weight_diff` | 比较目标权重和实际提交的权重。有差异时检查过滤、成分变化和仓位缩放 |
-| 开盘后持仓 | `max_abs_weight_diff` | 比较目标权重和执行后的持仓权重。有差异时再查拒单、旧仓和费用 |
+| 开盘后持仓 | `max_abs_weight_diff` | 比较目标权重和开盘成交后的持仓快照。有差异时核对[开盘估值](backtest.md#没有交易时权重为什么也会变)、拒单和费用 |
 
 同一时刻的日期与零点时间戳按同一条信号核对。若旧持仓、窗口或同一因子权重冲突，脚本停止。信号权重必须覆盖目标名单且不能多出其他股票。
 

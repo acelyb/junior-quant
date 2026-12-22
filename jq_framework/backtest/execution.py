@@ -27,18 +27,35 @@ def _finite_price(value: float) -> bool:
     return bool(pd.notna(value) and np.isfinite(value))
 
 
+def _last_mark(previous: pd.DataFrame) -> float | None:
+    """Find the last price used when sessions without an open were skipped."""
+    opens = previous["open"]
+    closes = previous["close"]
+    for i in range(len(previous) - 1, -1, -1):
+        op = opens.iat[i]
+        if _finite_price(op) and op > 0:
+            close = closes.iat[i]
+            return close if _finite_price(close) and close > 0 else op
+    return None
+
+
 def execution_returns(
     pre_positions: Mapping[str, Mapping | float],
     post_positions: Mapping[str, Mapping | float],
     date: _Date,
     price_lookup: Mapping[str, pd.DataFrame],
+    *,
+    carry_missing: bool = False,
 ) -> tuple[float, list[dict]]:
     """Return ``(raw_return, legs)`` for one open-to-close trading day.
 
     ``pre_positions`` are the weights immediately before the current open,
     while ``post_positions`` are the weights immediately after all open trades.
-    Missing prices are skipped, matching the engines' existing missing-row
-    behavior.  ``legs`` is a diagnostic/attribution payload.
+    Each leg uses weights at the start of that phase. With carry_missing,
+    value missing bars at the last usable mark until an open is available.
+    A missing or nonpositive close retains that day's valid open. Other
+    callers keep their previous-row convention. Legs retain their original
+    weights for attribution even after the book has been revalued.
     """
     overnight = 0.0
     intraday = 0.0
@@ -52,12 +69,17 @@ def execution_returns(
         if rows.empty or previous.empty:
             continue
         op = rows["open"].iloc[0]
-        prev_close = previous["close"].iloc[-1]
+        prev_close = (
+            _last_mark(previous)
+            if carry_missing
+            else previous["close"].iloc[-1]
+        )
         weight = float(
             info.get("weight", 0.0) if isinstance(info, Mapping) else info
         )
         if (
-            not _finite_price(op)
+            prev_close is None
+            or not _finite_price(op)
             or not _finite_price(prev_close)
             or op <= 0
             or prev_close <= 0
@@ -87,7 +109,12 @@ def execution_returns(
         weight = float(
             info.get("weight", 0.0) if isinstance(info, Mapping) else info
         )
-        if not _finite_price(op) or not _finite_price(close) or op <= 0:
+        if (
+            not _finite_price(op)
+            or not _finite_price(close)
+            or op <= 0
+            or (carry_missing and close <= 0)
+        ):
             continue
         ret = float(close / op - 1.0)
         intraday += weight * ret
@@ -179,6 +206,35 @@ def _opening_price(frame: pd.DataFrame | None, date: _Date) -> float | None:
     if not _finite_price(bar.open) or bar.open <= 0:
         return None
     return float(bar.open)
+
+
+def revalue_stock_book(
+    book: _Book, phase_return: float, legs: list[dict]
+) -> _Book:
+    """Return end-of-phase weights without changing shares or cash.
+
+    Args:
+        book: Positions at the start of one overnight or intraday phase.
+        phase_return: Raw portfolio return for that phase, before overlays.
+        legs: Per-symbol returns from the same execution_returns call.
+
+    Returns:
+        Positions in units of ending NAV. An unquoted position retains its
+        value but its weight still changes when the rest of the book moves.
+
+    Raises:
+        ValueError: The ending NAV multiplier is nonpositive or nonfinite.
+    """
+    growth = 1.0 + phase_return
+    if not math.isfinite(growth) or growth <= 0.0:
+        raise ValueError("Stock valuation requires positive finite NAV")
+    returns = {leg["symbol"]: leg["ret"] for leg in legs}
+    marked = {}
+    for symbol, position in book.items():
+        updated = position.copy()
+        updated["weight"] *= (1.0 + returns.get(symbol, 0.0)) / growth
+        marked[symbol] = updated
+    return marked
 
 
 class _OpenAuction:
