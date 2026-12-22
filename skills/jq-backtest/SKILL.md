@@ -1,6 +1,6 @@
 ---
 name: jq-backtest
-description: 使用 junior-quant 的走步回测引擎做离线冒烟、历史样本外回放或对照实验，检查训练窗口、调仓与净值统计。
+description: 使用 junior-quant 的固定方向组合或走步回测引擎做离线冒烟、历史样本外回放或对照实验，检查训练窗口、调仓与净值统计。
 ---
 
 # 运行走步回测
@@ -52,6 +52,8 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 - API 可传 `persist_nav` 指定新的 Parquet 路径，核实文件存在及 `date`、`nav`、`bench_nav` 三列。比较两组时保持相同样本和费用，报告扣费收益、基准、最大回撤、换手、拒单和有效窗口数。合成示例仅用来验证运行流程。
 
 ## 股票开盘成交核对
+
+固定方向组合用 `python -m unittest tests.test_portfolio_valuation tests.test_stock_rebalance_calendar` 离线复查。按[账户输出说明](../../docs/backtest.md#固定方向组合怎样记账)核对实际持仓和成交费用。目标名单中可能有未成交的买单，名单外也可能有待卖持仓。
 
 单层走步回测先对照[调仓记录](../../docs/backtest.md#一次调仓如何对账)，再按[买入预算](../../docs/backtest.md#开盘时哪些钱能买入)核对冻结仓位、可用资金和手续费。缺少收益明细时，按[缺价规则](../../docs/backtest.md#缺报价时怎样计算收益)检查昨收、今开和今收。跨日卖出受阻时按[估值算例](../../docs/code-quality.md#单层走步跨日持仓估值)复算持仓市值和现金。核对隔夜收益用昨收权重，核对交易用今开市值，核对日内收益用成交后权重。
 

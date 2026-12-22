@@ -1,34 +1,52 @@
-"""
-组合回测（多因子选股）。
+"""按固定因子方向进行股票组合回测，收盘选股，下一交易日开盘成交。
 
-逻辑：
-- 在每个调仓日，对所有成分股算因子打分、选股、调仓
-- 非调仓日保持持仓（每日可能调仓，但换手控制约束实际换手）
-- 按等权持仓，跟踪组合净值
-- 与基准（成分股等权指数）对比，输出超额收益
-
-这是"截面选股"回测，和 backtest/runner.py 的"单标的择时"回测不同。
+与单层走步回测共享开盘成交和市值换算。目标权重只用于下单，
+未成交的卖单保留持仓，净值与费用按实际成交结算。
 """
+
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import yaml
 
-from jq_framework.data.fetchers.fetcher import (get_index_constituents, get_batch_daily, get_index_daily,
-                          get_stock_industry_map, get_index_real_daily)
-from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
-from jq_framework.factors import base as factor_base
-from jq_framework.factors.composite import load_factor, composite_score, select_portfolio, compute_turnover
-from jq_framework.risk.timing import MarketTimer
-from jq_framework.backtest.limits import is_tradeable
-from jq_framework.backtest.intraday_filter import filter_by_volume, filter_by_open_strength, filter_by_amplitude
+from jq_framework.backtest.execution import (
+    StockPosition,
+    execute_stock_open,
+    execution_returns,
+    revalue_stock_book,
+    vol_relative_weights,
+)
+from jq_framework.backtest.intraday_filter import (
+    filter_by_amplitude,
+    filter_by_open_strength,
+    filter_by_volume,
+)
+from jq_framework.backtest.performance import (
+    closing_nav_stats,
+    print_performance,
+)
 from jq_framework.backtest.rebalance import rebalance_due, rebalance_interval
-from jq_framework.backtest.performance import closing_nav_stats, print_performance
-from jq_framework.backtest.execution import execution_returns, vol_relative_weights
+from jq_framework.data.fetchers.fetcher import (
+    get_batch_daily,
+    get_index_constituents,
+    get_index_daily,
+    get_index_real_daily,
+    get_stock_industry_map,
+)
+from jq_framework.data.fetchers.fetcher_fundamental import (
+    build_fundamental_data,
+)
+from jq_framework.factors import base as factor_base
+from jq_framework.factors.composite import (
+    composite_score,
+    compute_turnover,
+    load_factor,
+    select_portfolio,
+)
+from jq_framework.risk.manager import RiskManager
+from jq_framework.risk.timing import MarketTimer
 
 
 def load_config(path: str | None = None, market: str | None = None) -> dict:
@@ -37,16 +55,22 @@ def load_config(path: str | None = None, market: str | None = None) -> dict:
     return _framework_load(path, market)
 
 
-def run_portfolio_backtest(cfg: dict, universe: str | None = None,
-                           verbose: bool = True,
-                           valid_min: dict[str, pd.DataFrame] | None = None) -> dict:
-    """
-    运行多因子组合回测。
+def run_portfolio_backtest(
+    cfg: dict,
+    universe: str | None = None,
+    verbose: bool = True,
+    valid_min: dict[str, pd.DataFrame] | None = None,
+) -> dict:
+    """运行固定因子方向的股票组合回测。
 
-    cfg: 配置
-    universe: 股票池指数名（覆盖配置）
-    valid_min: 分钟级数据 {symbol: df}，供执行层 open_strength 过滤用。None=不启用第二因子过滤。
-    返回: 回测结果字典
+    Args:
+        cfg: 包含 multifactor 配置的字典。
+        universe: 覆盖配置中的股票池，默认使用配置值。
+        verbose: 是否输出加载进度和回测摘要。
+        valid_min: 按股票代码索引的分钟行情，缺省时跳过开盘强度过滤。
+
+    Returns:
+        组合与基准绩效、期末实际持仓名单、费用率之和、调仓和风控统计。
     """
     mf = cfg["multifactor"]
     universe = universe or mf["universe"]
@@ -66,7 +90,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     all_syms = sorted(set(syms + bench_syms))
     price_dfs = get_batch_daily(all_syms, start=bt["start"], progress=verbose)
 
-    # 3. 对齐日期轴：取所有股票共有的交易日
+    # 3. 取各股票交易日的并集。
     valid = {s: df for s, df in price_dfs.items() if not df.empty}
     if verbose:
         print(f"有效股票: {len(valid)}/{len(all_syms)}")
@@ -124,7 +148,6 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
                  + cost_cfg.get("stamp_duty", 0.0005))
 
     # 风控管理器
-    from jq_framework.risk.manager import RiskManager
     risk_cfg = mf.get("risk", {})
     risk = RiskManager(
         stop_loss=risk_cfg.get("stop_loss", 0.10),
@@ -138,7 +161,8 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     market_timer = MarketTimer(mf.get("market_timing", {}))
 
     # 持仓状态：{symbol: {"weight":权重, "entry_price":买入价, "entry_date":买入日}}
-    holdings: dict[str, dict] = {}
+    holdings: dict[str, StockPosition] = {}
+    deferred_sales: dict[str, float] = {}
     pending_trade: list[str] | None = None  # T日产生、T+1开盘执行的信号
     last_signal_session = None
     rebalance_days = rebalance_interval(mf["select"], universe)
@@ -178,40 +202,14 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
             cov = market_timer.coverage()
             print(f"  RSRS 大盘择时: 覆盖{cov[0]}天 均仓{cov[1]:.2f} 满仓{cov[3]*100:.0f}%")
 
-    def get_open(sym, date):
-        df = valid.get(sym)
-        if df is None:
-            return None
-        row = df[df["date"] == date]
-        return row["open"].iloc[0] if not row.empty else None
-
     for i, date in enumerate(dates):
-        day_cost = 0.0
-        # Positions held immediately before the open earn the close-to-open
-        # return.  Keep this snapshot before stop/rebalance execution so an
-        # open sale does not erase its overnight PnL.
-        pre_trade_holdings = {s: dict(info) for s, info in holdings.items()}
+        overnight, night_legs = execution_returns(
+            holdings, {}, date, valid, carry_missing=True
+        )
+        opening = revalue_stock_book(holdings, overnight, night_legs)
 
-        # --- (a) 开盘前先检查止盈止损（基于昨日持仓的历史买入价） ---
-        # 必须在调仓前检查，否则保留持仓的 entry_price 会被重置成今天开盘价，导致永不触发
-        if holdings:
-            to_sell = risk.filter_stops(holdings, date, valid)
-            to_sell = [s for s in to_sell if is_tradeable(s, date, valid, "sell")]  # 跌停开盘锁死：持有次日重试
-            if to_sell:
-                for s in to_sell:
-                    reason = risk.check_stop(get_open(s, date), holdings[s]["entry_price"])
-                    stop_count[reason] = stop_count.get(reason, 0) + 1
-                sell_w = sum(holdings[s]["weight"] for s in to_sell)
-                day_cost += sell_w * cost_sell
-                total_cost += sell_w * cost_sell
-                holdings = {s: info for s, info in holdings.items() if s not in to_sell}
-                # 释放的权重按比例放大到剩余持仓（保持满仓）
-                if holdings:
-                    scale = 1.0 / sum(info["weight"] for info in holdings.values())
-                    for s in holdings:
-                        holdings[s]["weight"] *= scale
-
-        # --- (b) 执行昨日产生的待成交信号：次日开盘价成交 ---
+        # None keeps pending sales alive. An empty target sells everything.
+        new_weights = None
         if pending_trade is not None:
             new_syms = pending_trade
             target_w = 1.0 / len(new_syms) if new_syms else 0
@@ -220,46 +218,42 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
             if risk.target_vol is not None and new_syms:
                 # P1-10：权重归一化唯一实现（与 walk_forward/信号侧共享）
                 new_weights = vol_relative_weights(new_syms, date, valid, risk)
-            # 大盘择时仓位乘数（RSRS）：对整个组合统一缩放总仓位（满仓→底仓）。
-            # 在个股波动率加权（相对权重层）之后、交易成本计算之前施加（总仓位层），
-            # 串联非并联。默认关闭时 get_multiplier 恒 1.0 无开销。
+            # 先定个股相对权重，再用市场择时乘数缩放目标总仓位。
             if market_timer.enabled and new_syms:
                 market_mult = market_timer.get_multiplier(date)
-                new_weights = {s: w * market_mult for s, w in new_weights.items()}
-            # 交易成本：买入新增 + 卖出退出 + 再平衡
-            old_w = {s: info["weight"] for s, info in holdings.items()}
-            buy_amt = sum(new_weights[s] for s in new_syms if s not in old_w)
-            sell_amt = sum(old_w[s] for s in old_w if s not in new_weights)
-            rebal = sum(abs(new_weights.get(s, 0) - old_w.get(s, 0))
-                        for s in set(new_weights) | set(old_w))
-            trade_cost = (buy_amt * cost_buy + sell_amt * cost_sell
-                          + rebal * (cost_buy + cost_sell) / 2) / 2
-            day_cost += trade_cost
-            total_cost += trade_cost
-            # 建立新持仓：保留旧持仓的 entry_price/entry_date，新增用今天开盘价
-            new_holdings = {}
-            for s in new_syms:
-                op = get_open(s, date)
-                if op is None:
-                    continue
-                if not is_tradeable(s, date, valid, "buy"):  # 涨停开盘锁死：跳过
-                    continue
-                if s in holdings:
-                    # 保留持仓：买入价和买入日不变
-                    new_holdings[s] = {"weight": new_weights[s],
-                                       "entry_price": holdings[s]["entry_price"],
-                                       "entry_date": holdings[s]["entry_date"]}
-                else:
-                    new_holdings[s] = {"weight": new_weights[s],
-                                       "entry_price": op, "entry_date": date}
-            holdings = new_holdings
-            pending_trade = None
+                new_weights = {
+                    s: w * market_mult for s, w in new_weights.items()
+                }
 
-        # --- (c) 计算当日组合收益：隔夜段 + 开盘后段 ---
-        # 新仓位从当日开盘价开始计收益，不能把买入前的隔夜跳空算进去。
-        port_ret, _ = execution_returns(pre_trade_holdings, holdings, date, valid)
+        holdings, deferred_sales, fills, day_cost, _ = execute_stock_open(
+            opening,
+            new_weights,
+            deferred_sales,
+            date,
+            valid,
+            risk,
+            cost_buy,
+            cost_sell,
+        )
+        if new_weights is not None:
+            # Preserve ranking for the turnover buffer. Blocked exits outside
+            # the basket must remain in the account until actually sold.
+            holdings = {
+                s: holdings[s]
+                for s in dict.fromkeys([*new_weights, *holdings])
+                if s in holdings
+            }
+        pending_trade = None
+        total_cost += day_cost
+        for _, side, _, _, reason in fills:
+            if side == "sell" and reason in stop_count:
+                stop_count[reason] += 1
 
-        nav *= (1 + port_ret) * (1 - day_cost)
+        intraday, day_legs = execution_returns(
+            {}, holdings, date, valid, carry_missing=True
+        )
+        holdings = revalue_stock_book(holdings, intraday, day_legs)
+        nav *= (1 + overnight) * (1 - day_cost) * (1 + intraday)
         br = bench_ret.get(date, 0.0) if not bench_ret.empty else 0.0
         if br is None or (isinstance(br, float) and np.isnan(br)):
             br = 0.0
@@ -267,7 +261,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
         nav_series.append({"date": date, "nav": nav})
         bench_series.append({"date": date, "nav": bench_nav})
 
-        # --- (d) 当日收盘产生信号（次日开盘执行，rebalance_days 控制换仓频率）---
+        # 收盘信号只在下一交易日开盘执行。
         if (retry_when_empty and not holdings) or rebalance_due(i, last_signal_session, rebalance_days):
             current = {s: df[df["date"] <= date] for s, df in valid.items()
                        if (df["date"] <= date).any()}
@@ -279,7 +273,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
                 continue  # 没有名单，下一个收盘继续尝试
             new_syms = select_portfolio(score, top_n, list(holdings.keys()), buffer)
             # 执行层过滤：链式 volume_surge → open_strength（T 日收盘信号 → T+1 开盘成交）。
-            # 无归因 hook，直接改 new_syms；turnovers 在过滤后算，反映过滤后实际换手。
+            # 换手率按过滤后的目标名单统计，费用另按实际成交计算。
             ifilt = mf.get("intraday_filter", {})
             vs_cfg = ifilt.get("volume_surge", {}) if ifilt.get("enabled") else {}
             if vs_cfg.get("enabled", True) and vs_cfg:
@@ -333,7 +327,7 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     result["amp_backfilled"] = amp_backfilled
     result["industry_neutral"] = industry_neutral
     if verbose:
-        print(f"  累计交易成本 : {total_cost:.2%} (占初始资金)")
+        print(f"  每日交易费用率之和 {total_cost:.2%}")
         print(f"  止盈止损触发 : 止损{stop_count['stop_loss']}次 止盈{stop_count['take_profit']}次")
         if vol_filtered or vol_backfilled:
             print(f"  放量过滤     : 净剔除{vol_filtered}次 兜底补回{vol_backfilled}次")
@@ -345,7 +339,12 @@ def run_portfolio_backtest(cfg: dict, universe: str | None = None,
     return result
 
 
-def _stats(nav_series, bench_series, turnovers, verbose):
+def _stats(
+    nav_series: list[dict],
+    bench_series: list[dict],
+    turnovers: list[float],
+    verbose: bool,
+) -> dict:
     result = closing_nav_stats(nav_series, bench_series)
     result["avg_turnover"] = np.mean(turnovers) if turnovers else 0.0
     if verbose:
@@ -359,7 +358,8 @@ def _stats(nav_series, bench_series, turnovers, verbose):
     return result
 
 
-def main():
+def main() -> None:
+    """从命令行读取配置并运行固定方向组合回测。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=None)
     parser.add_argument("--universe", default=None, help="股票池: csi300/csi500/csi1000")
