@@ -9,11 +9,18 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
 
+from scripts import futures_factor_health as health
 from scripts.futures_factor_health import (
     _combo_ir, check_window_consistency, residual_check, tail_check)
 
@@ -43,6 +50,66 @@ def _ret_to_window(rets, start="2024-01-01"):
     dates = pd.date_range(start, periods=len(rets), freq="B")
     nav = np.cumprod(1.0 + np.asarray(rets))
     return pd.DataFrame({"date": dates, "nav": nav})
+
+
+class ReportOutputTest(unittest.TestCase):
+    """Protect existing reports across both suites and explicit paths."""
+
+    def setUp(self) -> None:
+        """Run the command in a temporary working directory."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(directory.name)
+
+    def test_existing_reports_stop_before_evaluation(self) -> None:
+        """Reject occupied default and custom paths before running a suite."""
+        cases = [
+            ([], "research/futures_factor_health.csv"),
+            (["--suite", "tsmom_ens", "--read-only"],
+             "research/futures_tsmom_ensemble_health.csv"),
+            (["--out", "custom.csv", "--read-only"], "custom.csv"),
+        ]
+        for args, name in cases:
+            with self.subTest(path=name):
+                path = Path(name)
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"previous result")
+                errors = io.StringIO()
+                cfg = {"futures": {"factor_health": {"factors": ["test"]}}}
+                with (
+                    mock.patch("sys.argv", ["health", *args]),
+                    mock.patch.object(health, "load_config", return_value=cfg),
+                    mock.patch.object(health, "health_card") as evaluate,
+                    contextlib.redirect_stderr(errors),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    health.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("--out", errors.getvalue())
+                self.assertIn(name, errors.getvalue())
+                evaluate.assert_not_called()
+                self.assertEqual(path.read_bytes(), b"previous result")
+
+    def test_competing_writer_preserves_first_report(self) -> None:
+        """Keep the first completed CSV when a second writer publishes."""
+        path = Path("reports/new.csv")
+        health._write_report(pd.DataFrame({"value": [1]}), path)
+        with self.assertRaises(FileExistsError):
+            health._write_report(pd.DataFrame({"value": [2]}), path)
+        self.assertEqual(path.read_text(), "value\n1\n")
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_failed_write_leaves_destination_available_for_retry(self) -> None:
+        """Discard an incomplete CSV so the same path can be retried."""
+        path = Path("new.csv")
+        frame = pd.DataFrame({"value": [1]})
+        with (mock.patch.object(frame, "to_csv", side_effect=OSError),
+              self.assertRaises(OSError)):
+            health._write_report(frame, path)
+        self.assertEqual(list(Path.cwd().iterdir()), [])
+        health._write_report(frame, path)
+        pd.testing.assert_frame_equal(pd.read_csv(path), frame)
 
 
 class ComboIrWeightTest(unittest.TestCase):

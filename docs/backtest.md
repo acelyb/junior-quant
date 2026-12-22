@@ -214,6 +214,8 @@ flowchart TD
 
 ### 为什么没有生成健康卡
 
+`--read-only` 限制的是数据缓存读写。运行有因子的套件时，脚本会在回测前检查报告路径，若已存在则退出。请用 `--out` 指定新文件。生成 CSV 期间若其他进程先写入该路径，脚本也会保留先写入的报告并报错。
+
 [健康卡脚本](../scripts/futures_factor_health.py)的默认套件先读 `futures.factor_health.factors`。列表为空时跳过计算。单独指定 `--suite tsmom_ens` 时使用该套件自带的列表。运行后没有分窗归因结果时，也会返回空表。命令行收到空表就退出，既不创建 CSV，也不覆盖旧文件。检查本次结果时以终端输出的保存路径为准。
 
 **验证入口**　[固定方向组合](../tests/test_portfolio_valuation.py) · [开盘成交](../tests/test_stock_open.py) · [收益分段](../tests/test_execution.py) · [换窗](../tests/test_walk_forward_windows.py) · [清仓](../tests/test_walk_forward_liquidation.py) · [绩效](../tests/test_performance.py) · [期货换月](../tests/futures/test_rollover_pnl.py)
