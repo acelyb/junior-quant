@@ -202,6 +202,31 @@ class OpenAccountingTest(unittest.TestCase):
             )
         self.assertEqual(book, {"A": _position(1.0)})
 
+    def test_invalid_fees_fail_before_trading(self) -> None:
+        """Invalid rates must not produce trades or contaminate NAV."""
+        book = {"A": _position(1.0)}
+        risk = mock.Mock()
+        risk.check_stop_for_date.return_value = None
+        for side in ("buy_fee", "sell_fee"):
+            rates = [-0.01, float("nan"), float("inf"), -float("inf")]
+            if side == "sell_fee":
+                rates.extend([1.0, 1.01])
+            for rate in rates:
+                with self.subTest(side=side, rate=rate):
+                    fees = {"buy_fee": 0.0, "sell_fee": 0.0, side: rate}
+                    with self.assertRaisesRegex(ValueError, side):
+                        execution.execute_stock_open(
+                            book,
+                            {"B": 1.0},
+                            {},
+                            _OPEN,
+                            {"A": _bar(), "B": _bar()},
+                            risk,
+                            fees["buy_fee"],
+                            fees["sell_fee"],
+                        )
+        risk.check_stop_for_date.assert_not_called()
+
     def test_high_fees_cannot_spend_frozen_capital(self) -> None:
         """After 99% sale fees, 0.4 sold leaves 0.004 for a buy and its fee."""
         book = {"A": _position(0.6), "B": _position(0.4)}
@@ -246,6 +271,40 @@ class OpenAccountingTest(unittest.TestCase):
         )
         self.assertEqual(fills, [("688001", "sell", 0.5, 94.0, "take_profit")])
         self.assertEqual(post, {"B": _position(0.5)})
+
+    def test_invalid_weights_fail_before_trading(self) -> None:
+        """An invalid target or pending sale must not invent sale proceeds."""
+        book = {"A": _position(0.5)}
+        for bad in (-0.1, float("inf"), float("nan")):
+            for field in ("target", "deferred_sales", "holdings"):
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaisesRegex(ValueError, field):
+                        execution.execute_stock_open(
+                            {"A": _position(bad)}
+                            if field == "holdings"
+                            else book,
+                            {"A": bad} if field == "target" else None,
+                            {"A": bad} if field == "deferred_sales" else {},
+                            _OPEN,
+                            {"A": _bar()},
+                            manager.RiskManager(),
+                            0.0,
+                            0.0,
+                        )
+
+    def test_rounding_must_not_erase_all_equity(self) -> None:
+        """Fail explicitly when a buy fee consumes NAV at float precision."""
+        with self.assertRaisesRegex(ValueError, "NAV"):
+            execution.execute_stock_open(
+                {},
+                {"A": 1.0},
+                {},
+                _OPEN,
+                {"A": _bar()},
+                manager.RiskManager(),
+                1e20,
+                0.0,
+            )
 
     def test_blocked_then_released_across_sessions(self) -> None:
         """A blocked reduction is retried, not sold twice or reinvested."""

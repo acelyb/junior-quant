@@ -10,6 +10,7 @@ silently using different timing conventions.
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping
+import math
 from typing import TypeAlias, TypedDict
 
 import numpy as np
@@ -338,10 +339,23 @@ class _OpenAuction:
 
     def settle(self, fee: float) -> _Report:
         """Express holdings against net NAV. The caller debits the fee once."""
+        if not 0.0 <= fee < 1.0:
+            raise ValueError("Trading costs must leave positive opening NAV")
         if fee:
             for position in self.positions.values():
                 position["weight"] /= 1.0 - fee
         return self.positions, self.reductions, self.fills, fee, self.rejected
+
+
+def _check_weights(field: str, weights: Iterable[float]) -> None:
+    """Reject invalid long-only inputs before a reduction can oversell."""
+    total = 0.0
+    for weight in weights:
+        if pd.isna(weight) or weight < 0:
+            raise ValueError(f"{field} weights must be finite and nonnegative")
+        total += weight
+    if not math.isfinite(total):
+        raise ValueError(f"{field} weights must have a finite sum")
 
 
 def execute_stock_open(
@@ -378,7 +392,21 @@ def execute_stock_open(
         Post-fee positions, pending reductions, ordered fills, total fee and
         rejection counts by side. Each fill contains symbol, side, amount,
         opening price and reason. Amounts and fees use pre-fee opening NAV.
+
+    Raises:
+        ValueError: A rate or active weight is negative or nonfinite, the
+            sell rate reaches 100%, or trading costs exhaust opening NAV.
     """
+    if pd.isna(buy_fee) or not math.isfinite(buy_fee) or buy_fee < 0:
+        raise ValueError("buy_fee must be finite and nonnegative")
+    if pd.isna(sell_fee) or not 0.0 <= sell_fee < 1.0:
+        raise ValueError("sell_fee must be in [0, 1)")
+    _check_weights("holdings", (p["weight"] for p in holdings.values()))
+    if target is None:
+        _check_weights("deferred_sales", deferred_sales.values())
+    else:
+        _check_weights("target", target.values())
+
     auction = _OpenAuction(holdings, date, prices)
     sold, reinvestable = auction.sell(
         target,
