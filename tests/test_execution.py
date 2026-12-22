@@ -92,8 +92,8 @@ class ExecutionReturnTests(unittest.TestCase):
         dates = pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-03"])
         prices = pd.DataFrame({
             "date": dates,
-            "open": [99.0, 120.0, 132.0],
-            "close": [100.0, 130.0, 140.0],
+            "open": [99.0, 105.0, 109.0],
+            "close": [100.0, 108.0, 112.0],
         })
 
         class FakeFactor:
@@ -123,7 +123,7 @@ class ExecutionReturnTests(unittest.TestCase):
         original = runner.execution_returns
 
         def spy(*args, **kwargs):
-            calls.append((args[0], args[1]))
+            calls.append((args[2], args[0], args[1]))
             return original(*args, **kwargs)
 
         with patch.object(runner, "get_index_constituents", return_value=["A"]), \
@@ -131,15 +131,22 @@ class ExecutionReturnTests(unittest.TestCase):
              patch.object(runner, "get_index_daily", return_value=pd.DataFrame(
                  {"date": dates, "nav": [1.0, 1.0, 1.0]})), \
              patch.object(runner, "load_factor", return_value=FakeFactor()), \
-             patch.object(runner, "is_tradeable", return_value=True), \
              patch.object(runner, "execution_returns", side_effect=spy):
-            runner.run_portfolio_backtest(cfg, verbose=False)
+            result = runner.run_portfolio_backtest(cfg, verbose=False)
 
-        self.assertGreaterEqual(len(calls), 2)
-        # The second day executes the signal formed on day one: the new
-        # position is present only in the post-trade map.
-        self.assertEqual(calls[1][0], {})
-        self.assertIn("A", calls[1][1])
+        # No overnight exposure on entry. The next session starts with A.
+        self.assertEqual(
+            [(date, list(pre), list(post)) for date, pre, post in calls],
+            [
+                (dates[0], [], []),
+                (dates[0], [], []),
+                (dates[1], [], []),
+                (dates[1], [], ["A"]),
+                (dates[2], ["A"], []),
+                (dates[2], [], ["A"]),
+            ],
+        )
+        self.assertAlmostEqual(result["total_return"], 112 / 105 - 1)
 
     def test_walk_forward_calls_execution_decomposition(self):
         import jq_framework.backtest.walk_forward as walk_forward
