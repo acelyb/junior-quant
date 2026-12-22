@@ -19,6 +19,8 @@ description: 在 junior-quant 中编写或审查 Python 代码、维护文档或
 
 本仓验收时逐项检查本次差异，保留现有调用约定，避免顺带重排无关代码。按 [调试指南](../jq-debug/SKILL.md) 运行受影响的测试。仓库已配置的格式和静态检查按配置执行，缺少自动检查时人工复核并说明覆盖范围。`git diff --cached --check` 仅用于检查空白等补丁问题。
 
+每完成一个独立功能或修复，立即在仓库根目录运行 `bash scripts/check_quality.sh --worktree` 和相关回归测试。核对未跟踪的新文件也已纳入检查，修复问题后再继续下一批。
+
 按[代码质量指南](../../docs/code-quality.md)检查本次 Python 差异、新文件格式和 mypy 覆盖的模块。提交前用 `pre-commit run` 检查暂存内容。工具未覆盖的 Google Style 要求仍需人工逐项复核。
 
 ### 代码变更与交付检查
