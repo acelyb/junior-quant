@@ -6,14 +6,19 @@ the post-trade position earns the open-to-close return.  Keeping this logic in
 one pure function prevents the portfolio and walk-forward engines from
 silently using different timing conventions.
 """
+
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping
+from typing import TypeAlias, TypedDict
 
 import numpy as np
 import pandas as pd
 
 from jq_framework.backtest.limits import is_tradeable
+from jq_framework.risk.manager import RiskManager
+
+_Date: TypeAlias = str | pd.Timestamp
 
 
 def _finite_price(value: float) -> bool:
@@ -22,9 +27,9 @@ def _finite_price(value: float) -> bool:
 
 
 def execution_returns(
-    pre_positions: Mapping[str, Mapping],
-    post_positions: Mapping[str, Mapping],
-    date,
+    pre_positions: Mapping[str, Mapping | float],
+    post_positions: Mapping[str, Mapping | float],
+    date: _Date,
     price_lookup: Mapping[str, pd.DataFrame],
 ) -> tuple[float, list[dict]]:
     """Return ``(raw_return, legs)`` for one open-to-close trading day.
@@ -47,7 +52,9 @@ def execution_returns(
             continue
         op = rows["open"].iloc[0]
         prev_close = previous["close"].iloc[-1]
-        weight = float(info.get("weight", 0.0) if isinstance(info, Mapping) else info)
+        weight = float(
+            info.get("weight", 0.0) if isinstance(info, Mapping) else info
+        )
         if (
             not _finite_price(op)
             or not _finite_price(prev_close)
@@ -57,8 +64,15 @@ def execution_returns(
             continue
         ret = float(op / prev_close - 1.0)
         overnight += weight * ret
-        legs.append({"date": date, "symbol": symbol, "phase": "overnight",
-                     "weight": weight, "ret": ret})
+        legs.append(
+            {
+                "date": date,
+                "symbol": symbol,
+                "phase": "overnight",
+                "weight": weight,
+                "ret": ret,
+            }
+        )
 
     for symbol, info in post_positions.items():
         df = price_lookup.get(symbol)
@@ -69,13 +83,22 @@ def execution_returns(
             continue
         op = rows["open"].iloc[0]
         close = rows["close"].iloc[0]
-        weight = float(info.get("weight", 0.0) if isinstance(info, Mapping) else info)
+        weight = float(
+            info.get("weight", 0.0) if isinstance(info, Mapping) else info
+        )
         if not _finite_price(op) or not _finite_price(close) or op <= 0:
             continue
         ret = float(close / op - 1.0)
         intraday += weight * ret
-        legs.append({"date": date, "symbol": symbol, "phase": "intraday",
-                     "weight": weight, "ret": ret})
+        legs.append(
+            {
+                "date": date,
+                "symbol": symbol,
+                "phase": "intraday",
+                "weight": weight,
+                "ret": ret,
+            }
+        )
     # The portfolio is marked at the open before trades, then at the close
     # after trades.  The two wealth changes therefore compound; adding them
     # would make an unchanged position differ from close/previous-close.
@@ -83,14 +106,14 @@ def execution_returns(
 
 
 def vol_relative_weights(
-    symbols,
-    date,
+    symbols: Iterable[str],
+    date: _Date,
     price_lookup: Mapping[str, pd.DataFrame],
-    risk,
+    risk: RiskManager,
     *,
     fallback_on_error: float | None = None,
 ) -> dict[str, float]:
-    """个股波动率相对权重（Σmult>0 时和为 1）——信号/两回测引擎共享的唯一实现（P1-10）。
+    """信号与两种回测引擎共用的个股波动率相对权重（P1-10）。
 
     此前三份独立副本（daily_portfolio._signal_weights / walk_forward /
     portfolio_runner）公式代数等价但异常路径已漂移：信号侧 try/except→1.0
@@ -127,105 +150,249 @@ def vol_relative_weights(
     return {s: target_w * mults[s] / avg_mult for s in syms}
 
 
-def execute_stock_open(holdings, target, deferred_sales, date, prices, risk, buy_fee, sell_fee,
-                       *, reinvest_stop_loss=True, reinvest_take_profit=True, eligible_buys=None):
-    """Execute a single-layer open. Fill amounts use pre-fee open NAV as numeraire.
+class StockPosition(TypedDict):
+    """Single-layer holding with its original entry basis."""
 
-    A new target supersedes outstanding reductions. Between baskets only those
-    reductions and risk exits can sell. Only risk-exit proceeds fund interim buys.
-    """
-    positions = {s: dict(p) for s, p in holdings.items()}
-    reductions = {}
-    fills = []
-    rejected = {"buy": 0, "sell": 0}
-    quotes = {}
+    weight: float
+    entry_price: float
+    entry_date: _Date
 
-    def fill_price(symbol, side):
-        if symbol not in quotes:
-            frame = prices.get(symbol)
-            rows = frame[frame["date"] == date] if frame is not None else None
-            price = None
-            if rows is not None and not rows.empty:
-                bar = rows.iloc[0]
-                volume = bar.get("volume", 1.)
-                if (pd.notna(volume) and volume > 0 and pd.notna(bar.open)
-                        and np.isfinite(bar.open) and bar.open > 0):
-                    price = float(bar.open)
-            quotes[symbol] = price
-        price = quotes[symbol]
-        if price is None or not is_tradeable(symbol, date, prices, side):
-            rejected[side] += 1
+
+_Book = dict[str, StockPosition]
+_Weights = Mapping[str, float]
+_Fill = tuple[str, str, float, float, str]
+_Report = tuple[_Book, dict[str, float], list[_Fill], float, dict[str, int]]
+
+
+def _opening_price(frame: pd.DataFrame | None, date: _Date) -> float | None:
+    """Read the first bar, retaining support for frames without volume."""
+    if frame is None:
+        return None
+    rows = frame[frame["date"] == date]
+    if rows.empty:
+        return None
+    bar = rows.iloc[0]
+    volume = bar.get("volume", 1.0)
+    if pd.isna(volume) or volume <= 0:
+        return None
+    if not _finite_price(bar.open) or bar.open <= 0:
+        return None
+    return float(bar.open)
+
+
+class _OpenAuction:
+    """Keep the mutable ledger and quote cache local to a single open."""
+
+    def __init__(
+        self,
+        holdings: Mapping[str, StockPosition],
+        date: _Date,
+        prices: dict[str, pd.DataFrame],
+    ) -> None:
+        self.holdings = holdings
+        self.date = date
+        self.prices = prices
+        self.positions = {s: p.copy() for s, p in holdings.items()}
+        self.quotes: dict[str, float | None] = {}
+        self.reductions: dict[str, float] = {}
+        self.blocked_stops: set[str] = set()
+        self.fills: list[_Fill] = []
+        self.rejected = {"buy": 0, "sell": 0}
+
+    def _fill_price(self, symbol: str, side: str) -> float | None:
+        # Only the raw price can be shared between a sale and a new buy.
+        if symbol not in self.quotes:
+            self.quotes[symbol] = _opening_price(
+                self.prices.get(symbol), self.date
+            )
+        price = self.quotes[symbol]
+        if price is None or not is_tradeable(
+            symbol, self.date, self.prices, side
+        ):
+            self.rejected[side] += 1
             return None
         return price
 
-    blocked_stops = set()
-    reinvestable_sales = 0.
-    sold = 0.
-    for symbol, position in holdings.items():
-        weight = position["weight"]
-        desired = (target.get(symbol, 0.) if target is not None
-                   else deferred_sales.get(symbol, weight))
-        reason = risk.check_stop_for_date(symbol, date, prices, position["entry_price"],
-                                          position["entry_date"])
+    def _sell(self, symbol: str, desired: float, reason: str | None) -> float:
+        """Return sold notional and carry only unfilled target reductions."""
+        weight = self.positions[symbol]["weight"]
         quantity = weight if reason else weight - desired
         if quantity <= 0:
-            continue
-        price = fill_price(symbol, "sell")
+            return 0.0
+        price = self._fill_price(symbol, "sell")
         if price is None:
             if reason:
-                blocked_stops.add(symbol)
+                self.blocked_stops.add(symbol)
             if desired < weight:
-                reductions[symbol] = desired
-            continue
+                self.reductions[symbol] = desired
+            return 0.0
         if reason or desired == 0:
-            del positions[symbol]
+            del self.positions[symbol]
         else:
-            positions[symbol]["weight"] = desired
-        fills.append((symbol, "sell", quantity, price, reason or "passive"))
-        sold += quantity
-        if ((reason == "take_profit" and reinvest_take_profit)
-                or (reason == "stop_loss" and reinvest_stop_loss)):
-            reinvestable_sales += quantity
+            self.positions[symbol]["weight"] = desired
+        self.fills.append(
+            (symbol, "sell", quantity, price, reason or "passive")
+        )
+        return quantity
 
-    held = sum(p["weight"] for p in positions.values())
-    sell_cost = sold * sell_fee
-    cash = max(0., 1. - held - sell_cost)
-    if target is not None:
-        # Frozen positions occupy part of the requested gross exposure. New
-        # purchases share the remaining budget in proportion to their shortfalls.
-        increases = {s: w - positions.get(s, {}).get("weight", 0.) for s, w in target.items()}
-        budget = min(cash / (1. + buy_fee), max(0., sum(target.values()) - held))
-    else:
-        budget = min(cash, reinvestable_sales * (1. - sell_fee)) / (1. + buy_fee)
-        increases = {s: p["weight"] for s, p in positions.items()
-                     if budget > 0 and s not in reductions}
+    def sell(
+        self,
+        target: _Weights | None,
+        deferred_sales: _Weights,
+        risk: RiskManager,
+        reinvest_stop_loss: bool,
+        reinvest_take_profit: bool,
+    ) -> tuple[float, float]:
+        """Return gross sales and the subset eligible for interim purchases."""
+        sold = reinvestable = 0.0
+        for symbol, position in self.holdings.items():
+            desired = (
+                target.get(symbol, 0.0)
+                if target is not None
+                else deferred_sales.get(symbol, position["weight"])
+            )
+            reason = risk.check_stop_for_date(
+                symbol,
+                self.date,
+                self.prices,
+                position["entry_price"],
+                position["entry_date"],
+            )
+            quantity = self._sell(symbol, desired, reason)
+            sold += quantity
+            if (reason == "take_profit" and reinvest_take_profit) or (
+                reason == "stop_loss" and reinvest_stop_loss
+            ):
+                reinvestable += quantity
+        return sold, reinvestable
 
-    orders = []
-    for symbol, weight in increases.items():
-        if eligible_buys is not None and symbol not in eligible_buys:
-            continue
-        if weight > 0 and budget > 0 and symbol not in blocked_stops:
-            price = fill_price(symbol, "buy")
-            if price is not None:
-                orders.append((symbol, weight, price))
-    requested = sum(w for _, w, _ in orders)
-    bought = 0.
-    if requested:
+    def _buy_plan(
+        self,
+        target: _Weights | None,
+        buy_fee: float,
+        sell_cost: float,
+        net_proceeds: float,
+    ) -> tuple[float, dict[str, float]]:
+        """Return the spending cap and relative demand before quote checks."""
+        held = sum(p["weight"] for p in self.positions.values())
+        cash = max(0.0, 1.0 - held - sell_cost)
+        if target is None:
+            budget = min(cash, net_proceeds) / (1.0 + buy_fee)
+            return budget, {
+                s: p["weight"]
+                for s, p in self.positions.items()
+                if budget > 0 and s not in self.reductions
+            }
+
+        # Frozen positions consume both cash and target exposure.
+        room = max(0.0, sum(target.values()) - held)
+        budget = min(cash / (1.0 + buy_fee), room)
+        increases = {}
+        for symbol, weight in target.items():
+            position = self.positions.get(symbol)
+            increases[symbol] = weight - (
+                position["weight"] if position else 0.0
+            )
+        return budget, increases
+
+    def buy(
+        self,
+        target: _Weights | None,
+        eligible_buys: Collection[str] | None,
+        buy_fee: float,
+        sell_cost: float,
+        net_proceeds: float,
+    ) -> float:
+        """Allocate cash among tradable orders and cap target increases."""
+        budget, demand = self._buy_plan(
+            target, buy_fee, sell_cost, net_proceeds
+        )
+        orders = []
+        for symbol, weight in demand.items():
+            if eligible_buys is not None and symbol not in eligible_buys:
+                continue
+            if weight > 0 and budget > 0 and symbol not in self.blocked_stops:
+                price = self._fill_price(symbol, "buy")
+                if price is not None:
+                    orders.append((symbol, weight, price))
+        requested = sum(weight for _, weight, _ in orders)
+        if not requested:
+            return 0.0
         scale = budget / requested
         if target is not None:
-            scale = min(1., scale)
+            scale = min(1.0, scale)
+        reason = "rebalance" if target is not None else "stop_reinvest"
+        bought = 0.0
         for symbol, weight, price in orders:
             amount = weight * scale
-            if symbol not in positions:
-                positions[symbol] = {"weight": 0., "entry_price": price, "entry_date": date}
-            positions[symbol]["weight"] += amount
-            fills.append((symbol, "buy", amount, price, "rebalance" if target is not None else "stop_reinvest"))
+            if symbol not in self.positions:
+                self.positions[symbol] = {
+                    "weight": 0.0,
+                    "entry_price": price,
+                    "entry_date": self.date,
+                }
+            self.positions[symbol]["weight"] += amount
+            self.fills.append((symbol, "buy", amount, price, reason))
             bought += amount
+        return bought
 
-    fee = sell_cost + bought * buy_fee
-    # mark_day deducts the fee from NAV. Intraday exposures use that net NAV
-    # so a fee charged to cash does not also reduce the value of retained shares.
-    if fee:
-        for position in positions.values():
-            position["weight"] /= 1. - fee
-    return positions, reductions, fills, fee, rejected
+    def settle(self, fee: float) -> _Report:
+        """Express holdings against net NAV. The caller debits the fee once."""
+        if fee:
+            for position in self.positions.values():
+                position["weight"] /= 1.0 - fee
+        return self.positions, self.reductions, self.fills, fee, self.rejected
+
+
+def execute_stock_open(
+    holdings: Mapping[str, StockPosition],
+    target: _Weights | None,
+    deferred_sales: _Weights,
+    date: _Date,
+    prices: dict[str, pd.DataFrame],
+    risk: RiskManager,
+    buy_fee: float,
+    sell_fee: float,
+    *,
+    reinvest_stop_loss: bool = True,
+    reinvest_take_profit: bool = True,
+    eligible_buys: Collection[str] | None = None,
+) -> _Report:
+    """Execute a single-layer opening auction without changing the input book.
+
+    Args:
+        holdings: Pre-trade weights, entry prices and entry dates by symbol.
+        target: New weights replacing pending reductions. An empty basket
+            liquidates all holdings. None leaves pending reductions in force.
+        deferred_sales: Remaining target weights for previously blocked sales.
+        date: Execution session.
+        prices: Daily bars by symbol.
+        risk: Stop evaluator. Calculation errors propagate to the caller.
+        buy_fee: Cost per unit bought.
+        sell_fee: Cost per unit sold.
+        reinvest_stop_loss: Reinvest stop-loss proceeds between baskets.
+        reinvest_take_profit: Reinvest take-profit proceeds between baskets.
+        eligible_buys: Symbols allowed to buy, or None for no restriction.
+
+    Returns:
+        Post-fee positions, pending reductions, ordered fills, total fee and
+        rejection counts by side. Each fill contains symbol, side, amount,
+        opening price and reason. Amounts and fees use pre-fee opening NAV.
+    """
+    auction = _OpenAuction(holdings, date, prices)
+    sold, reinvestable = auction.sell(
+        target,
+        deferred_sales,
+        risk,
+        reinvest_stop_loss,
+        reinvest_take_profit,
+    )
+    sell_cost = sold * sell_fee
+    bought = auction.buy(
+        target,
+        eligible_buys,
+        buy_fee,
+        sell_cost,
+        reinvestable * (1.0 - sell_fee),
+    )
+    return auction.settle(sell_cost + bought * buy_fee)
