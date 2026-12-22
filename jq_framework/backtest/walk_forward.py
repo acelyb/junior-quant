@@ -1482,6 +1482,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     holdings: dict[str, dict] = {}
     deferred_sales: dict[str, float] = {}
     pending_trade: list[str] | None = None
+    pending_signal_date = None
     session_index = {day: i for i, day in enumerate(dates)}
     last_signal_session = None
     # 簇B分层：layers.enabled=false 时此 dict 恒空，零副作用；enabled 时每层一套状态
@@ -1961,6 +1962,18 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             rejected_sells += rejected["sell"]
             rejected_buys += rejected["buy"]
             total_cost += day_cost
+            if attribution and pending_trade is not None:
+                # 收益明细会漏掉缺报价的持仓和空仓，直接记录开盘后账本。
+                attribution_log.setdefault("rebalance_executions", []).append(
+                    {
+                        "signal_date": pending_signal_date,
+                        "date": date,
+                        "weights": {
+                            s: position["weight"]
+                            for s, position in holdings.items()
+                        },
+                    }
+                )
             if attribution and fills:
                 attribution_log.setdefault("open_fills", []).extend(
                     {"date": date, "symbol": sym, "side": side, "weight": amount, "price": price}
@@ -2088,6 +2101,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                     amp_filtered += astats["filtered"]
                     amp_backfilled += astats["backfilled"]
                 pending_trade = _pending
+                pending_signal_date = date
                 last_signal_session = session_index[date]
                 # 归因 hook A：调仓日记录各 directed 因子对"次日将持仓"股票的截面打分
                 # （new_syms 即次日开盘将建的持仓；cs 取自 composite_score 返回，与现场重算逐字相同）

@@ -44,6 +44,11 @@ class MLHistoryGateTest(unittest.TestCase):
         self.assertEqual(list(tape["selection_scores"][0]["selected"]), ["old"])
         orders = {r["date"]: r["weights"] for r in tape["rebalance_orders"]}
         self.assertEqual(orders[dates[3]], {})
+        executions = tape["rebalance_executions"]
+        self.assertEqual(executions[0]["signal_date"], dates[2])
+        self.assertEqual(executions[0]["date"], dates[3])
+        self.assertEqual(executions[0]["weights"], {})
+        self.assertEqual(list(executions[1]["weights"]), ["new"])
         self.assertEqual(orders[dates[4]], {"new": 1.})
         buys = [(f["date"], f["symbol"]) for f in tape["open_fills"] if f["side"] == "buy"]
         self.assertEqual(buys[0], (dates[4], "new"))
