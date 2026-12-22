@@ -31,6 +31,8 @@ git config --local commit.template .gitmessage
 
 ## 每次改完代码
 
+每批完成后先运行 `bash scripts/check_quality.sh --worktree` 和受影响的测试。`--worktree` 用临时索引抓取当前磁盘上的 Python 文件和 `pyproject.toml`，包括未跟踪且未被忽略的新文件。默认相对 `HEAD` 检查，在选项后加 `origin/main` 可包含分支差异。部分暂存的文件按磁盘内容检查，真实暂存区保留原样。准备提交时另查暂存版本。
+
 1. 按路径暂存要提交的文件，用 `git diff --cached` 核对内容。未跟踪、未暂存的改动不在本次检查范围内。
 2. 运行 `pre-commit run`。它临时隐藏未暂存改动，结束后还原。按报错的文件和行号修复，重新暂存后再检查。提交信息在实际提交时单独检查。
 3. 运行相关测试。准备 PR 时，在没有未暂存 Python 和配置改动的情况下执行下面的完整检查。
