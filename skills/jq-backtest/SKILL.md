@@ -51,6 +51,12 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 - 先看 `universe_metadata` 的成分来源、`window_reports` 的训练和测试边界。按当时成分重放需要有生效日期的历史名单。使用当期名单回填时要标明偏差。
 - API 可传 `persist_nav` 指定新的 Parquet 路径，核实文件存在及 `date`、`nav`、`bench_nav` 三列。比较两组时保持相同样本和费用，报告扣费收益、基准、最大回撤、换手、拒单和有效窗口数。合成示例仅用来验证运行流程。
 
+## 股票开盘成交核对
+
+单层走步回测先对照[调仓记录](../../docs/backtest.md#一次调仓如何对账)，再按[买入预算](../../docs/backtest.md#开盘时哪些钱能买入)核对冻结仓位、可用资金和手续费。缺少收益明细时，按[缺价规则](../../docs/backtest.md#缺报价时怎样计算收益)检查昨收、今开和今收。跨日卖出受阻时另查[持仓估值偏差](../../docs/code-quality.md#待修复单层走步跨日持仓估值)。
+
+运行 `python -m unittest tests.test_stock_open tests.test_stock_open_accounting tests.test_stock_open_missing tests.test_walk_forward_liquidation` 离线复查。
+
 ## 期货回测异常
 
 按[期货回测何时停止](../../docs/backtest.md#期货回测何时停止)判断缺失项。保留严格缓存设置，核对异常中的文件名。策略或归因报错时先复现首个异常。核对缺失交易规则时使用的默认保证金比例。多窗口对照应分别验证[汇总净值和段内原值](../../docs/backtest.md#分窗归因怎样拼接)。对照同一回测的健康卡和 `factor_stats`，逐因子核对累计收益与夏普。指定新的 `--out` 路径保留旧报告。用 `python -m unittest tests.futures.test_futures_failures tests.futures.test_roll_yield_failures tests.futures.test_factor_health` 离线验证。
