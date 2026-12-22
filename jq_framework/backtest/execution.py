@@ -414,6 +414,14 @@ def _check_weights(field: str, weights: Iterable[float]) -> None:
         raise ValueError(f"{field} weights must have a finite sum")
 
 
+def validate_stock_fees(buy_fee: float, sell_fee: float) -> None:
+    """Reject nonfinite or negative fees and sales exhausting the proceeds."""
+    if pd.isna(buy_fee) or not math.isfinite(buy_fee) or buy_fee < 0:
+        raise ValueError("buy_fee must be finite and nonnegative")
+    if pd.isna(sell_fee) or not 0.0 <= sell_fee < 1.0:
+        raise ValueError("sell_fee must be in [0, 1)")
+
+
 def execute_stock_open(
     holdings: Mapping[str, StockPosition],
     target: _Weights | None,
@@ -453,10 +461,7 @@ def execute_stock_open(
         ValueError: A rate or active weight is negative or nonfinite, the
             sell rate reaches 100%, or trading costs exhaust opening NAV.
     """
-    if pd.isna(buy_fee) or not math.isfinite(buy_fee) or buy_fee < 0:
-        raise ValueError("buy_fee must be finite and nonnegative")
-    if pd.isna(sell_fee) or not 0.0 <= sell_fee < 1.0:
-        raise ValueError("sell_fee must be in [0, 1)")
+    validate_stock_fees(buy_fee, sell_fee)
     _check_weights("holdings", (p["weight"] for p in holdings.values()))
     if target is None:
         _check_weights("deferred_sales", deferred_sales.values())

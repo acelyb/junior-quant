@@ -40,6 +40,7 @@ from jq_framework.factors.composite import load_factor, composite_score, select_
 from jq_framework.factors.composite_ml import composite_score_ml
 from jq_framework.factors.ml_diagnostics import summarize_ml_exposure
 from jq_framework.factors.ic import calc_factor_ic, ic_summary, _future_return
+from jq_framework.backtest import layered
 from jq_framework.backtest.direction import DirectionPolicy, resolve_policy
 from jq_framework.risk.manager import RiskManager
 from jq_framework.risk.timing import MarketTimer
@@ -177,7 +178,7 @@ def _resolve_layers(mf: dict, universe: str) -> tuple[bool, dict | None]:
     """按层解析选股数量、换手缓冲和调仓间隔。
 
     关闭分层时返回 (False, None)。启用时每层先继承基础配置，
-    再应用层内设置和分池覆盖。各层等权，层内按目标数量均分。
+    再应用层内设置和分池覆盖。初始资金按层均分，调仓时层内按目标数量均分。
     """
     lc = mf.get("layers", {}) or {}
     if not lc.get("enabled", False):
@@ -1490,19 +1491,20 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     pending_signal_date = None
     session_index = {day: i for i, day in enumerate(dates)}
     last_signal_session = None
-    # 簇B分层：layers.enabled=false 时此 dict 恒空，零副作用；enabled 时每层一套状态
-    # （lstate[name] = {holdings, pending_trade, last_signal_session, directed, series_cache}）。
-    # 状态跨窗口延续（同 legacy），directed/series_cache 每窗口由 Edit-3 块刷新。聚合走
-    # A 分层子组合 w_s=Σ_l δ(l,s)(1/n_layers)/N_l，见测试段分层分支。
+    # Each layer has its own signal clock and a persistent share of capital.
     if layers_enabled and not (reinvest_stop_loss and reinvest_take_profit):
         raise ValueError("止盈止损留现金对照仅支持单层执行")
-    if layers_enabled:
-        lstate: dict[str, dict] = {ln: {"holdings": {}, "pending_trade": None,
-                                        "last_signal_session": None,
-                                        "directed": [], "series_cache": None}
-                                   for ln in layer_specs}
-    else:
-        lstate = {}
+    lstate: dict[str, dict] = {
+        name: {
+            "pending_trade": None,
+            "last_signal_session": None,
+            "directed": [],
+            "series_cache": None,
+        }
+        for name in (layer_specs or {})
+    }
+    accounts = {name: layered.Layer(1 / len(lstate)) for name in lstate}
+    closing_all = False
     total_cost = 0.0
     turnovers = []  # 每次调仓的单边换手率采集（compute_turnover），供 avg_turnover 报告
     stop_count = {"stop_loss": 0, "take_profit": 0}
@@ -1555,11 +1557,57 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         nav_series.append({"date": date, "nav": nav})
         bench_series.append({"date": date, "nav": bench_nav})
 
+    def settle_layers(date: pd.Timestamp, window: int) -> None:
+        """Execute one layered session, including blocked liquidations."""
+        nonlocal total_cost, rejected_buys, rejected_sells
+        baskets = {k: st["pending_trade"] for k, st in lstate.items()}
+        old_names = list(layered.weights(accounts))
+        day = layered.trade_day(
+            accounts,
+            baskets,
+            date,
+            valid,
+            risk,
+            cost_buy,
+            cost_sell,
+            record=attribution,
+        )
+        for state in lstate.values():
+            state["pending_trade"] = None
+        total_cost += day.cost
+        rejected_buys += day.rejected_buys
+        rejected_sells += day.rejected_sells
+        if any(order is not None for order in baskets.values()):
+            new_names = list(layered.weights(accounts))
+            turnovers.append(compute_turnover(new_names, old_names))
+        elif day.liquidated:
+            turnovers.append(day.liquidated / 2)
+        for symbol, reason, price, entry in day.exits:
+            if reason in stop_count:
+                stop_count[reason] += 1
+            if collect_exit_pnls:
+                pnl = price / entry - 1
+                exit_pnls[reason].append(pnl)
+                if collect_exit_events:
+                    exit_events.append({
+                        "symbol": symbol,
+                        "sell_date": date,
+                        "reason": reason,
+                        "sell_price": price,
+                        "pnl": pnl,
+                    })
+        if attribution:
+            attribution_log.setdefault("layer_fills", []).extend(
+                {"date": date, "window": window, **fill}
+                for fill in day.fills
+            )
+        mark_day(date, window, day.raw_return, day.cost, day.legs)
+
     def liquidate_day(date, window):
         nonlocal liquidation_weights, total_cost, rejected_sells
         overnight, legs = execution_returns(
             liquidation_weights, {}, date, valid,
-            carry_missing=not layers_enabled,
+            carry_missing=True,
         )
         open_values = liquidation_weights.copy()
         for leg in legs:
@@ -1588,7 +1636,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         net_open = (1 + overnight) * (1 - day_cost)
         post = {s: value / net_open for s, value in open_values.items()}
         intraday, day_legs = execution_returns(
-            {}, post, date, valid, carry_missing=not layers_enabled
+            {}, post, date, valid, carry_missing=True
         )
         for leg in day_legs:
             post[leg["symbol"]] *= 1 + leg["ret"]
@@ -1680,21 +1728,21 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             deferred_sales.clear()
             pending_trade = None
             last_signal_session = None
-            # Snapshot the same aggregate weights the active path held at the close.
-            books = [holdings]
             if layers_enabled:
-                books = [st["holdings"] for st in lstate.values()]
-                for st in lstate.values():
-                    st["pending_trade"] = None
-                    st["last_signal_session"] = None
-            for book in books:
-                for symbol, position in book.items():
-                    weight = 1 / len(books) / len(book) if layers_enabled else position["weight"]
-                    liquidation_weights[symbol] = liquidation_weights.get(symbol, 0.0) + weight
-                    liquidation_entries.setdefault(symbol, []).append(position["entry_price"])
-                book.clear()
-            for date in test_dates:
-                liquidate_day(date, wi)
+                for name, state in lstate.items():
+                    state["pending_trade"] = None
+                    state["last_signal_session"] = None
+                    accounts[name].liquidating = True
+                for date in test_dates:
+                    settle_layers(date, wi)
+                closing_all = any(a.liquidating for a in accounts.values())
+            else:
+                for symbol, position in holdings.items():
+                    liquidation_weights[symbol] = position["weight"]
+                    liquidation_entries[symbol] = [position["entry_price"]]
+                holdings.clear()
+                for date in test_dates:
+                    liquidate_day(date, wi)
             window_reports.append({"window": wi, "train_end": train_end,
                                    "window_start": str(test_dates[0].date()),
                                    "window_end": str(test_dates[-1].date()),
@@ -1704,10 +1752,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                                    "status": "all_factors_insignificant"})
             continue
 
-        # 簇B分层：按因子 layer 标注把训练后的 directed 分片到各层（静态训练只算方向，权重来自
-        # config，跨层无冲突；结果 dict 与单层路径各出各的测试段）。层容 + series 缓存子集化
-        # 按因子名复用序列缓存。
-        # 层状态(lstate)跨窗口延续：holdings 持有跨窗口，directed/series_cache 每窗口按新训练刷新。
+        # 每窗更新各层信号和缓存，持仓与各层资金占比在 accounts 中跨窗延续。
         if layers_enabled:
             for _ln, _st in lstate.items():
                 _st["directed"] = []
@@ -1717,7 +1762,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 _laid.setdefault(getattr(_f, "layer", None) or "slow", []).append((_f, _w))
             for _ln, _st in lstate.items():
                 _st["directed"] = _laid.get(_ln, [])
-            # 空层（全部因子走一组）不 emit：各层仍需独立选股，保证每层在总 N 里占份。
+            # 没有有效因子的层仍保留本层资金。
             _diag_layers = {_ln: len(_st["directed"]) for _ln, _st in lstate.items()}
             if verbose:
                 print(f"  窗口{wi} 分层因子数 (slow/medium/fast): "
@@ -1758,121 +1803,35 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         # --- 测试：在测试段用训练出的方向选股回测 ---
         w_nav_start = nav
         if layers_enabled:
-            # ======== 簇B分层路径（独立分支，legacy 单层不动） ========
-            # 聚合 A 分层子组合：w_s = Σ_l δ(l,s)×(1/n_layers)/N_l，
-            # 每层独立等权子组合、跨层重叠权重相加，总毛敞口恒~1。
-            # 各层独立调仓周期（slow/medium/fast），某层刷新只动自己的 pending_trade，
-            # 他层 holdings 冻结 → 聚合 diff 成本对冻结层≈0，实现真实低换手（问题②解药）。
-            # 与 legacy 差异（实验记录）：① 层内不做个股 vol-weight（等权，保持基权1/N_l干净），
-            # 风险缩放统一走顶层 port_ret（RSRS/CPPI/vol-target，默认全关→no-op）；② RSRS 改顶层。
-            n_layers = len(lstate)
-
-            def _layer_positions():
-                pos = {}
-                for _lnn, _stt in lstate.items():
-                    _ld = _stt["holdings"]
-                    if not _ld:
+            # Cancel stale targets at refit. Never clear shares without a sale.
+            for name, state in lstate.items():
+                if not state["directed"]:
+                    state["pending_trade"] = None
+                    state["last_signal_session"] = None
+                    accounts[name].liquidating = True
+            for date in test_dates:
+                settle_layers(date, wi)
+                if closing_all:
+                    closing_all = any(a.liquidating for a in accounts.values())
+                    if closing_all:
                         continue
-                    _base = (1.0 / n_layers) / len(_ld)
-                    for _s in _ld:
-                        pos[_s] = pos.get(_s, 0.0) + _base
-                return pos
-
-            for date, marked in active_dates(test_dates, wi):
-                day_cost = 0.0
-                # Snapshot positions before open execution.  These positions
-                # carry the close-to-open return even when a stop or rebalance
-                # sells them at today's open.
-                pre_layer_positions = _layer_positions()
-                # (a) 止盈止损 —— 逐层：止出的该层剩余按等权归一（保持层毛敞口=1/n_layers）
-                for ln, st in lstate.items():
-                    if not st["holdings"]:
-                        continue
-                    to_sell = risk.filter_stops(st["holdings"], date, valid)
-                    sellable = [s for s in to_sell if is_tradeable(s, date, valid, "sell")]
-                    rejected_sells += len(to_sell) - len(sellable)
-                    to_sell = sellable
-                    if to_sell:
-                        for s in to_sell:
-                            reason = risk.check_stop_for_date(s, date, valid, st["holdings"][s]["entry_price"],
-                                                              st["holdings"][s].get("entry_date"))
-                            stop_count[reason] = stop_count.get(reason, 0) + 1
-                        sell_w = sum(st["holdings"][s]["weight"] for s in to_sell) / n_layers
-                        day_cost += sell_w * cost_sell
-                        total_cost += sell_w * cost_sell
-                        st["holdings"] = {s: i for s, i in st["holdings"].items() if s not in to_sell}
-                        if st["holdings"]:
-                            per = 1.0 / len(st["holdings"])
-                            for s in st["holdings"]:
-                                st["holdings"][s]["weight"] = per
-                # (b) 执行 —— 聚合 diff 成本（慢层冻结→重平衡≈0）
-                pending_layers = [ln for ln, st in lstate.items() if st["pending_trade"] is not None]
-                if pending_layers:
-                    old_pos = _layer_positions()
-                    temp_hold = {}
-                    for ln in pending_layers:
-                        st = lstate[ln]
-                        syms = st["pending_trade"]
-                        per = 1.0 / len(syms) if syms else 0.0
-                        nh = {}
-                        for s in syms:
-                            op = get_open(s, date)
-                            if op is None:
-                                continue
-                            if not is_tradeable(s, date, valid, "buy"):
-                                rejected_buys += 1
-                                continue
-                            old = st["holdings"].get(s)
-                            if old:
-                                nh[s] = {"weight": per, "entry_price": old["entry_price"],
-                                         "entry_date": old["entry_date"]}
-                            else:
-                                nh[s] = {"weight": per, "entry_price": op, "entry_date": date}
-                        temp_hold[ln] = nh
-
-                    def _pos_with():
-                        pos = {}
-                        for _lnn, _stt in lstate.items():
-                            _ld = temp_hold[_lnn] if _lnn in temp_hold else _stt["holdings"]
-                            if not _ld:
-                                continue
-                            _bb = (1.0 / n_layers) / len(_ld)
-                            for _s in _ld:
-                                pos[_s] = pos.get(_s, 0.0) + _bb
-                        return pos
-
-                    new_pos = _pos_with()
-                    buy_amt = sum(new_pos[s] for s in new_pos if s not in old_pos)
-                    sell_amt = sum(old_pos[s] for s in old_pos if s not in new_pos)
-                    rebal = sum(abs(new_pos.get(s, 0) - old_pos.get(s, 0))
-                                for s in set(new_pos) | set(old_pos))
-                    trade_cost = (buy_amt * cost_buy + sell_amt * cost_sell
-                                  + rebal * (cost_buy + cost_sell) / 2) / 2
-                    day_cost += trade_cost
-                    total_cost += trade_cost
-                    turnovers.append(compute_turnover(list(new_pos.keys()), list(old_pos.keys())))
-                    for ln in pending_layers:
-                        lstate[ln]["holdings"] = temp_hold[ln]
-                        lstate[ln]["pending_trade"] = None
-                if not marked:
-                    port_ret, legs = execution_returns(pre_layer_positions, _layer_positions(), date, valid)
-                    mark_day(date, wi, port_ret, day_cost, legs)
                 # (d) 收盘逐层产生信号（各层独立 rebalance_days/走各自 top_n+buffer）
                 _need_current = True
                 for ln, st in lstate.items():
+                    if not st["directed"] or accounts[ln].liquidating:
+                        continue
+                    book = accounts[ln].holdings
                     spec = layer_specs[ln]
-                    if (retry_when_empty and not st["holdings"]) or rebalance_due(
-                            session_index[date], st["last_signal_session"], spec["rebalance_days"]):
+                    due = rebalance_due(
+                        session_index[date],
+                        st["last_signal_session"],
+                        spec["rebalance_days"],
+                    )
+                    if (retry_when_empty and not book) or due:
                         if _need_current:
                             current = {s: df[df["date"] <= date] for s, df in valid.items()
                                        if (df["date"] <= date).any()}
                             _need_current = False
-                        if not st["directed"]:
-                            # 该层所有因子该窗口不显著：该层空仓（贡献0），不挂 pending
-                            st["holdings"] = {}
-                            st["pending_trade"] = None
-                            st["last_signal_session"] = None
-                            continue
                         out = composite_score(current, st["directed"], combine_cfg=combine_cfg,
                                               return_factors_cs=attribution,
                                               series_caches=st["series_cache"])
@@ -1884,8 +1843,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                         score = score.dropna()
                         if score.empty:
                             continue
-                        new_syms = select_portfolio(score, spec["top_n"],
-                                                    list(st["holdings"].keys()), spec["buffer"])
+                        new_syms = select_portfolio(
+                            score, spec["top_n"], list(book), spec["buffer"]
+                        )
                         ifilt = mf.get("intraday_filter", {})
                         vs_cfg = ifilt.get("volume_surge", {}) if ifilt.get("enabled") else {}
                         if vs_cfg.get("enabled", True) and vs_cfg:
@@ -1926,10 +1886,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                                 attribution_log["selection_scores"].append(
                                     {"date": date, "window": wi, "factor": factor.name,
                                      "weight": w, "selected_scores": cs.reindex(new_syms).to_dict(),
-                                     "previous": list(st["holdings"].keys()),
+                                     "previous": list(book),
                                      "selected": list(new_syms)})
-                    else:
-                        st["pending_trade"] = None
             window_reports.append({"window": wi, "train_end": train_end,
                                    "window_start": str(test_dates[0].date()),
                                    "window_end": str(test_dates[-1].date()),
