@@ -125,7 +125,9 @@ python scripts/futures_factor_health.py --help
 
 开发前按[代码质量指南](docs/code-quality.md)安装检查工具，提交前检查本次差异并运行相关测试。
 
-按[开发工作流](skills/jq-workflow/SKILL.md)核对分支、公开范围和验证结果。提交标题使用 `类型(模块): 简短说明`，例如 `feat(factors): 增加因子注册接口`。关键实现变化时同步更新设计文档。大批量运行前按[内存预算](skills/jq-workflow/SKILL.md#内存预算与动态调整)检查可用量。
+按[开发工作流](skills/jq-workflow/SKILL.md)核对公开范围和验证结果。建分支与发布按 [jq-git](skills/jq-git/SKILL.md) 执行。提交标题使用 `类型(模块): 简短说明`，例如 `feat(factors): 增加因子注册接口`。关键实现变化时同步更新设计文档。大批量运行前按[内存预算](skills/jq-workflow/SKILL.md#内存预算与动态调整)检查可用量。
+
+向 Agent 发送“全流程合入”即可授权提交、推送、创建或复用 PR、合入 `main` 并验收。涉及两个仓库时用“两仓全流程合入”。
 
 ## 数据源与许可
 

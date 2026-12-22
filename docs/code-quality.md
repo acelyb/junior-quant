@@ -1,6 +1,6 @@
 # 代码质量与提交检查
 
-[文档索引](README.md) · [开发工作流](../skills/jq-workflow/SKILL.md) · [检查配置](../pyproject.toml)
+[文档索引](README.md) · [开发工作流](../skills/jq-workflow/SKILL.md) · [提交、推送与合入](../skills/jq-git/SKILL.md) · [检查配置](../pyproject.toml)
 
 ## 先确定验收范围
 
