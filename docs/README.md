@@ -6,6 +6,7 @@
 |---|---|
 | 第一次安装，想看到一份名单 | [离线入门](getting-started.md) · [术语速查](glossary.md) |
 | 改了设置，想知道会影响哪里 | [配置优先级与字段](configuration.md) · [数据接口与单位](data-contracts.md) |
+| 准备改代码，需要哪些测试 | [验收等级与交付判断](../skills/jq-validation/SKILL.md) |
 | 改了代码，准备提 PR | [本地检查、覆盖率与代码审计清单](code-quality.md) |
 | 安装、取数、训练或回测遇到问题 | [故障排查](troubleshooting.md) · [调试与测试](../skills/jq-debug/SKILL.md) |
 
