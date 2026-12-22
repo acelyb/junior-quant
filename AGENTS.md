@@ -22,6 +22,8 @@
 
 按任务读取对应的 `SKILL.md`。命令从仓库根目录运行，使用当前项目的 Python 环境。新环境可用 `python -m pip install -e '.[data,ml]'` 安装框架和可选依赖。示例显式指定 `configs/example.yaml`，替换配置时核对数据和输出目录。
 
+修改或评审变更前，必须按 [jq-validation](skills/jq-validation/SKILL.md) 确定验收等级。交付时报告实际验证结果、未验证范围和遗留风险。
+
 | 任务 | 操作指南 |
 |---|---|
 | 数据预热、覆盖率检查、冻结缓存 | [jq-update-data](skills/jq-update-data/SKILL.md) |
