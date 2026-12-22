@@ -69,7 +69,7 @@ def is_tradeable(sym: str, date, valid: dict[str, pd.DataFrame], direction: str,
         return True
     open_price = row["open"].iloc[0]
     prev_close = prev["close"].iloc[-1]
-    if prev_close <= 0 or pd.isna(open_price) or pd.isna(prev_close):
+    if pd.isna(prev_close) or pd.isna(open_price) or prev_close <= 0:
         return True
     thresh = board_limit_fraction(sym, date) - tol
     change = open_price / prev_close - 1

@@ -16,6 +16,11 @@ import pandas as pd
 from jq_framework.backtest.limits import is_tradeable
 
 
+def _finite_price(value: float) -> bool:
+    """Check for nullable pandas scalars before converting to a boolean."""
+    return bool(pd.notna(value) and np.isfinite(value))
+
+
 def execution_returns(
     pre_positions: Mapping[str, Mapping],
     post_positions: Mapping[str, Mapping],
@@ -43,7 +48,12 @@ def execution_returns(
         op = rows["open"].iloc[0]
         prev_close = previous["close"].iloc[-1]
         weight = float(info.get("weight", 0.0) if isinstance(info, Mapping) else info)
-        if not np.isfinite(op) or not np.isfinite(prev_close) or op <= 0 or prev_close <= 0:
+        if (
+            not _finite_price(op)
+            or not _finite_price(prev_close)
+            or op <= 0
+            or prev_close <= 0
+        ):
             continue
         ret = float(op / prev_close - 1.0)
         overnight += weight * ret
@@ -60,7 +70,7 @@ def execution_returns(
         op = rows["open"].iloc[0]
         close = rows["close"].iloc[0]
         weight = float(info.get("weight", 0.0) if isinstance(info, Mapping) else info)
-        if not np.isfinite(op) or not np.isfinite(close) or op <= 0:
+        if not _finite_price(op) or not _finite_price(close) or op <= 0:
             continue
         ret = float(close / op - 1.0)
         intraday += weight * ret
