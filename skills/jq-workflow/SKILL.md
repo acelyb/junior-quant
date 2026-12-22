@@ -1,6 +1,6 @@
 ---
 name: jq-workflow
-description: 在 junior-quant 中编写或审查 Python 代码、创建分支、准备提交、推送、创建 PR/MR、检查冲突或合入时使用。包含 Google Python 风格、公开内容边界和模块化提交规范。
+description: 在 junior-quant 中编写或审查 Python 代码、维护文档或安排资源时使用。包含 Google Python 风格、公开内容边界、内存预算和交付检查。
 ---
 
 # 工作范围与提交检查
@@ -69,42 +69,7 @@ Linux 用 `free -h` 查看概况。计算时从 `/proc/meminfo` 读取 `MemTotal
 
 ## 从新分支到合入
 
-按用户明确指定的范围执行。一次可授权多项操作，做到最后一项就停；“继续”沿用已有授权，不扩大范围。
-
-| 用户指令 | 执行到哪一步 |
-| --- | --- |
-| 修改、测试 | 在开发分支完成修改和验证，保留本地差异，不自动提交。 |
-| 提交 | 只在本地提交。 |
-| 推送、提交并推送 | 仅推送对应开发分支；要求提交时先提交。已有同源 PR 会随之更新，不新建或合并 PR。 |
-| 创建 PR/MR | 为已推送的分支创建或复用 PR，填写变更和验证结果，检查后返回链接。若还需推送且未获授权，先说明缺口。 |
-| 准备合入、检查能否合入或有无冲突 | 只检查并报告差异、冲突和检查状态，不据此创建或合并 PR。 |
-| 确认合入 | 仅合并用户明确确认的 PR 到指定目标分支。 |
-
-`main` 默认只通过 PR/MR 合入。无冲突、CI 通过、审批通过或平台允许合并都不能代替用户确认。未经确认不得合入或启用自动合并。直接推送 `main` 或删除远端分支均需单独明确授权；合入后不主动删除源分支。
-
-### 保留每一笔提交
-
-- 独立改动分开提交，修正或撤销时追加提交。不得擅自压缩、丢弃、重排或改写已有提交。授权 PR 变基合入不等于授权本地改写历史或强推。推送已有分支前确认远端旧分支头是本地新分支头的祖先。
-- GitHub PR 只用 `Rebase and merge`，允许 SHA 改变，每笔提交须按原顺序独立保留。禁止 `Squash and merge` 和 `Create a merge commit`。若仓库规则不允许逐笔变基或 PR 的 `rebaseable` 不是 `true`，先停下核查，不换用其他方式。
-- **合入前**刷新远端引用，在本地保留已核对的 PR 源提交，记录目标和源 SHA。用 `git log --reverse --format='%H %B' <目标SHA>..<源SHA>` 和 PR 提交列表核对数量、顺序、完整提交信息及逐笔改动。发现待合入的本地提交尚未推送、源版本变化、合并提交或可能被跳过的空提交、重复补丁时，先查清再合入。
-- **合入后**重新抓取远端，确认 PR 为 `Merged`。从已合入 PR 的 `merge_commit_sha` 定位变基后的末笔提交，确认它在目标分支历史中。用 `git range-diff <目标SHA>..<源SHA> <实际起点>..<末笔SHA>` 比对新旧序列；实际起点是本次变基首笔提交的父提交。核对笔数、顺序、完整提交信息和每笔补丁一一对应，无额外合并提交。若目标分支并发更新，须区分其他改动，不能直接取最新的若干笔代替本次范围。
-- 无法确定范围或发现缺失、压缩、额外提交或未解释的差异时，报告并停止后续发布和清理，保留本地源历史。获准删除分支时，先核对其最新版本仍是已验证的源版本，避免误删新增提交。
-
-### 开发和发布
-
-1. **新任务。** 保留已有工作，执行 `git fetch --no-recurse-submodules origin`。除非用户指定其他基线，在干净的工作区用 `git switch --no-track -c <新分支> origin/main` 创建短期分支。继续已有任务时先核实当前开发分支。
-2. **提交与推送前检查。** 按下文检查公开边界、测试和提交信息。推送前刷新远端引用，用 `git rev-list --left-right --count origin/<目标分支>...HEAD` 查看落后数和新增数，用 `git log --merges origin/<目标分支>..HEAD` 和 `git diff --stat origin/<目标分支>...HEAD` 核对历史与范围。目标有更新或历史分叉时先检查变化及冲突。不要为同步目标分支额外创建合并提交。
-3. **发布开发分支。** 获准推送后核对源分支，用 `git push -u origin <开发分支>` 发布。涉及依赖时，确认所引用的版本已可从上游获取。
-4. **创建 PR。** 获准后核对 GitHub 的 `base` 是目标分支、`compare` 是已推送的开发分支，在 `Files changed` 复核改动。说明依赖关系，公开描述遵守下文的内容边界。
-5. **检查合入条件。** 用 `gh repo view --json rebaseMergeAllowed` 核实允许变基，再核对分支规则、PR 源和目标、检查与审批。下方查询中 `rebaseable` 为 `null` 时稍后重查，为 `false` 时报告无法逐笔变基。`mergeable=true` 不能替代该检查。
-6. **执行与核验。** 用户明确确认合入后，复核 PR 和目标分支。若平台要求排队或自动合并，先停下核查，不能自行启用。否则用 `gh pr merge <编号> --rebase --match-head-commit <源SHA>` 锁定已核对的源版本，再按上文逐笔验收。仓库可能自动删除源分支；关闭被替代的 PR 也需用户明确指示。
-
-在仓库目录中执行以下命令，把 `123` 换成 PR 编号。未安装 GitHub CLI 时在 PR 页面核对分支、检查结果和合并按钮提示。
-
-```bash
-gh api 'repos/{owner}/{repo}/pulls/123' \
-  --jq '{base: .base.ref, base_sha: .base.sha, head: .head.ref, head_sha: .head.sha, mergeable, rebaseable, merged, merge_commit_sha}'
-```
+建分支、提交、推送、创建 PR 或合入前，必须按 [jq-git](../jq-git/SKILL.md) 核对用户授权和目标版本。
 
 ## 公开内容边界
 
@@ -129,6 +94,4 @@ gh api 'repos/{owner}/{repo}/pulls/123' \
 
 ## 提交
 
-1. 仅暂存本次改动的明确路径。用 `git diff --cached --name-status`、`git diff --cached` 和 `git diff --cached --check` 核对文件、内容与格式。运行 `python scripts/guard_public.py` 复查公开边界，发现问题先调整改动范围。
-2. 标题使用 `type(scope): 简短说明`，`scope` 必填，写实际模块。例如 `feat(factors): 增加因子注册接口`、`fix(data): 修复日期解析`。一个提交聚焦一个改动，省略冗长过程说明和 `Co-Authored-By`。
-3. 提交后用 `git log -1 --format=%B` 和 `git status -sb` 检查提交信息与剩余修改。仅在本次用户授权的范围内进行远端操作。
+暂存范围、公开检查、提交格式和提交后复核见 [jq-git 的提交检查](../jq-git/SKILL.md#提交检查)。

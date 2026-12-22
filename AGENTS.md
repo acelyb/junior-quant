@@ -10,7 +10,7 @@
 
 ## 提交信息
 
-按 [从新分支到合入](skills/jq-workflow/SKILL.md#从新分支到合入) 操作，先确认目标分支，再检查 GitHub 实际允许的合并方式。
+按 [从新分支到合入](skills/jq-git/SKILL.md) 操作，先确认目标分支，再检查 GitHub 实际允许的合并方式。
 
 提交标题使用 `type(scope): 简短说明`，模块名必填。用一个具体动作说明改动，正文按需补充原因。提交信息中不添加 `Co-Authored-By`，研究读数、策略参数和实验裁决留在研究记录中。
 
@@ -26,6 +26,7 @@
 
 | 任务 | 操作指南 |
 |---|---|
+| 建分支、提交、推送、创建 PR、检查与合入 | [jq-git](skills/jq-git/SKILL.md) |
 | 数据预热、覆盖率检查、冻结缓存 | [jq-update-data](skills/jq-update-data/SKILL.md) |
 | 训练模型、检查标签和早停 | [jq-train-ml](skills/jq-train-ml/SKILL.md) |
 | 故障定位、运行单测 | [jq-debug](skills/jq-debug/SKILL.md) |

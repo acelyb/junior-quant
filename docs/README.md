@@ -99,4 +99,5 @@ flowchart LR
 - **第一次阅读**　先运行 `python -m jq_framework.examples.run_demo`。对照[因子与策略](scoring.md)理解两类输出。这个示例只计算信号，尚未模拟成交。
 - **核对历史结果**　先确认[数据日期和版本](data.md)，再查[训练与预测](signals.md)、[执行和费用](backtest.md)。
 - **新增模块或接口**　先找到上表中的输入、返回值和调用方，再按[扩展示例](extensions.md)实现。调整关键代码时执行[文档同步检查](../skills/jq-workflow/SKILL.md#关键代码与文档同步)。
+- **提交与合入**　按 [Git 流程](../skills/jq-git/SKILL.md) 核对授权、创建 PR、检查合入条件并逐笔验证。
 - **维护文档**　按[文档与示例检查](../skills/jq-workflow/SKILL.md#文档与示例检查)验证相对链接、标题和技能入口。
