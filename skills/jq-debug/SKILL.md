@@ -34,3 +34,7 @@ python -m jq_framework.examples.run_demo
 ## 股票因子缺值
 
 按[因子计算说明](../../docs/scoring.md#缺值和计算失败怎么区分)分别复现逐点计算、向量化和截面排名。确认只读设置已传到延迟取数入口。用 `python -m unittest tests.test_stock_factor_inputs` 验证异常传递和空行情处理。
+
+## 历史信号对账
+
+按[历史信号对账](../../docs/signals.md#如何核对历史信号)先核对名单，再分别比较委托和开盘后持仓。差额为 `null` 时先找缺失记录。用 `python -m unittest tests.test_signal_evidence tests.test_ml_signal_audit` 验证日期匹配和权重比较。

@@ -68,3 +68,29 @@ sequenceDiagram
 另一条入口 [run_daily](../jq_framework/signals/daily_runner.py) 逐个策略调用 `on_bar`，返回记录列表。期货允许列表缺省时放行，显式空列表则不放行任何策略。股票的空列表表示不限制。组合工具还会按策略名称选取方向。
 
 **验证入口**　[训练时间边界](../tests/test_ml_training_contract.py) · [同日多次保存](../tests/test_ml_model_store.py) · [预测日期](../tests/test_daily_portfolio_asof.py) · [持仓与权重](../tests/test_daily_portfolio_contract.py)
+
+## 如何核对历史信号
+
+想查某次调仓为什么和预测不同，先固定股票池、配置文件、行情快照和信号日。从仓库根目录运行[静态对账](../scripts/audit_signal_contract.py)或 [ML 对账](../scripts/audit_ml_signal_contract.py)。两者只读行情缓存，适用于单层股票组合。
+
+省略 `--config` 时沿用[框架配置查找顺序](configuration.md)。下面以 ML 为例。将配置和快照路径换成已有文件和目录，确认快照包含成分股、日线和因子需要的输入。静态对账只需替换脚本名。
+
+```bash
+python scripts/audit_ml_signal_contract.py \
+  --config configs/local.yaml --snapshot data/snapshots/your-snapshot \
+  --universe csi300 --start 2023-01-01 --end 2024-12-31
+```
+
+- 先看 `as_of`。静态脚本默认选最后一个有选股记录的信号日。ML 脚本优先选最近一次能关联开盘记录的信号日。加 `--as-of YYYY-MM-DD` 可指定日期。
+- 两个脚本固定训练 252 日、测试 63 日、步长 63 日。日线起点为 `--start` 前 403 个自然日。ML 脚本用 `multifactor.ml_serving.horizon` 训练并标记模型，默认 10 日。每个窗口的模型放在临时目录，退出时自动清理。
+- [对账逻辑](../scripts/audit_common.py)沿用回测记录中的旧持仓，按[调仓记录](backtest.md#一次调仓如何对账)核对下表。差额方向为信号权重减去对照权重。
+
+| 先看什么 | 字段 | 如何判断 |
+|---|---|---|
+| 名单 | `target_match` | 只比较股票集合。不同先看增减名单和 `factor_data_diag` |
+| 委托 | `max_abs_submitted_weight_diff` | 比较目标权重和实际提交的权重。有差异时检查过滤、成分变化和仓位缩放 |
+| 开盘后持仓 | `max_abs_weight_diff` | 比较目标权重和执行后的持仓权重。有差异时再查拒单、旧仓和费用 |
+
+同一时刻的日期与零点时间戳按同一条信号核对。若旧持仓、窗口或同一因子权重冲突，脚本停止。信号权重必须覆盖目标名单且不能多出其他股票。
+
+**空字典和空值含义不同。** `execution_weights: {}` 表示已确认空仓。缺执行记录时，`execution_date`、`execution_weights` 和对应差额均为 `null`。缺委托记录时委托字段也为 `null`。读取 JSON 的程序要先判断是否为 `null`，再比较数字。
