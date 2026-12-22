@@ -55,7 +55,7 @@ PY
 
 1. **日期放在哪一层。** 示例的日期在顶层 `backtest`。股票走步回测需要 `multifactor.backtest.start` 和 `end`。每日组合推算行情起点时也可能读取该层。参考[离线示例](getting-started.md#3-只改一个条件)在内存中复制。期货另读 `futures.start`。
 2. **缓冲是名额。** [选股器](../jq_framework/factors/composite.py)用排名切片。传入旧仓列表（包括空列表）且分数非空时，非零小数会引发 `TypeError`。禁用缓冲就设为整数 `0`，保留一名缓冲就设为 `1`。有 `select.buffer_by_universe` 时先检查当前股票池的覆盖值。
-3. **预测跨度、训练长度与调仓间隔分别生效。** `run_walk_forward` 的 `horizon` 缺省为 10，决定标签向后看多少条个股日线。`train_days` 缺省为 252，`test_days` 和 `step_days` 缺省均为 63。调仓还要看 `select` 和当日交易条件，见[窗口如何衔接](backtest.md#走步窗口如何衔接)。
+3. **预测跨度、训练长度与调仓间隔分别生效。** `run_walk_forward` 的 `horizon` 缺省为 10，决定标签向后看多少条个股日线。`train_days` 缺省为 252，`test_days` 和 `step_days` 缺省均为 63。单层调仓看 `select`，开启[分层回测](backtest.md#为什么要分快慢层)后各层按 `layers` 中的周期独立计数。实际成交还取决于当日交易条件，见[窗口如何衔接](backtest.md#走步窗口如何衔接)。
 
 ## 运行前的最后检查
 

@@ -7,7 +7,7 @@ description: 使用 junior-quant 的固定方向组合或走步回测引擎做�
 
 执行大批量任务前按[内存预算与动态调整](../jq-workflow/SKILL.md#内存预算与动态调整)检查余量。扩大回测前计入历史序列缓存和内部子进程。
 
-在仓库根目录使用带 `ml` 依赖的 Python。先固定标的池、日期、费用、训练天数、测试天数、滚动步长和标签跨度。`horizon` 控制标签跨度，交易频率由 `multifactor.select` 的调仓设置控制。
+在仓库根目录使用带 `ml` 依赖的 Python。先固定标的池、日期、费用、训练天数、测试天数、滚动步长和标签跨度。`horizon` 控制标签跨度，单层常规调仓周期由 `multifactor.select` 控制。启用分层后逐层核对 `multifactor.layers`。
 
 ## 纯离线示例
 
@@ -58,6 +58,12 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 单层走步回测先对照[调仓记录](../../docs/backtest.md#一次调仓如何对账)，再按[买入预算](../../docs/backtest.md#开盘时哪些钱能买入)核对冻结仓位、可用资金和手续费。缺少收益明细时，按[缺价规则](../../docs/backtest.md#缺报价时怎样计算收益)检查昨收、今开和今收。跨日卖出受阻时按[估值算例](../../docs/code-quality.md#单层走步跨日持仓估值)复算持仓市值和现金。核对隔夜收益用昨收权重，核对交易用今开市值，核对日内收益用成交后权重。
 
 运行 `python -m unittest tests.test_stock_open tests.test_stock_open_accounting tests.test_stock_open_missing tests.test_stock_valuation tests.test_walk_forward_liquidation` 离线复查。
+
+## 分层股票走步核对
+
+先确认 `multifactor.layers.enabled`。关闭时沿用单层检查。开启时按[分层周期与资金](../../docs/backtest.md#为什么要分快慢层)检查各层有效因子、调仓日和待卖。分层与 `ml`、`ridge` 互斥。初始资金均分，逐日按市值结转，未到期的层不因其他层调仓而恢复等权。
+
+开启 `attribution=True`，逐层按 `layer_fills` 的 `weight` 核对股数和现金，按 `market_weight` 复算对外费用。与按股票汇总的 `daily_returns` 核对收益。止盈止损和再投资分别计费。运行 `python -m unittest tests.test_layered_valuation tests.test_walk_forward_liquidation tests.test_stock_rebalance_calendar` 离线复查。
 
 ## 期货回测异常
 

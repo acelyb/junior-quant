@@ -50,7 +50,7 @@ python -m coverage report
 |---|---|
 | [公开守卫](../scripts/guard_public.py) | 检查新增和修改的文件路径与正文。新文档先核对公开范围，再更新索引和允许清单 |
 | [增量检查](../scripts/check_quality.sh) | diff-quality 按 Ruff 报告的行号筛选新增和修改行。新文件及重命名目标还要整文件通过 Ruff、格式和 mypy 检查 |
-| `python -m mypy` | 固定检查配置中列出的 9 个文件。跳过未列出的导入实现，忽略缺失的导入类型信息 |
+| `python -m mypy` | 固定检查配置中列出的 10 个文件。跳过未列出的导入实现，忽略缺失的导入类型信息 |
 | pytest 与 coverage.py | pytest 兼容现有 unittest 用例。失败的测试拦截 PR 检查，覆盖率统计 `jq_framework` 的语句和分支，暂不设最低值 |
 
 Ruff 覆盖行宽、命名、导入顺序、类型标注和文档字符串等规则。错误定位在未改动行时可能漏报。审查时按 [Google Python 规范](../skills/jq-workflow/SKILL.md#google-python-编码与审查规范)复核接口、异常处理和资源释放。用 `ruff format --diff 文件路径` 预览格式差异，避免重排无关代码。
@@ -86,6 +86,12 @@ python -m mypy jq_framework
 [历史信号对账](signals.md#如何核对历史信号)用信号日关联开盘后持仓。用 `python -m unittest tests.test_signal_evidence tests.test_ml_history_gate tests.test_stock_open` 离线检查拒单空仓、缺报价留仓和缺执行记录。
 
 [股票开盘执行器](backtest.md#开盘时哪些钱能买入)已纳入 mypy 检查。[现金账测试](../tests/test_stock_open_accounting.py)按成交明细独立核对现金、持仓和手续费。[缺价测试](../tests/test_stock_open_missing.py)检查两种缺值表示下的风控、成交和收益。
+
+## 分层走步成交与估值
+
+旧版 `99fb113` 会按实际买到的股票数重新均分仓位。假设某层有 200 元，计划等额买甲、乙，买入费率 1%。甲涨停买不到，乙开盘 100 元，收盘 108 元。只买一股乙，付费 1 元，现金剩 99 元。收盘净值应为 `(99 + 108) / 200 = 1.035`，旧版为 `1.0692`。
+
+运行 `python -m unittest tests.test_layered_valuation tests.test_walk_forward_liquidation tests.test_stock_rebalance_calendar`。用[分层账本测试](../tests/test_layered_valuation.py)核对固定周期、逐层持股、拒单、同股抵扣和跨窗清仓。种子 942 的算例用现金和股数重建四个窗口的逐日净值及费用。评估旧报告时保留原件，按[分层成交记录](backtest.md#两层交易同一只股票怎么对账)定位差异。
 
 ## 固定方向组合成交与估值
 
