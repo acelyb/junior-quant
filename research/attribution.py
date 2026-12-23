@@ -1,24 +1,13 @@
-"""
-多因子收益归因（截面回归法）。
+"""按评分周期解释实际持有股票的等权平均价格收益。
 
-回答："样本外超额收益里，每个因子各贡献多少？" —— 特别要看 size 因子是否一家独大。
-
-算法（Brinson 式截面回归）：
-1. 从走步回测取收盘评分、次日开盘委托和实际持仓，以及隔夜和日内收益。
-2. 按开盘持仓划分评分周期，用个股持有期收益对收盘评分做截面回归。
-   r_i = α + Σ β_f · score_{f,i} + ε   （i 遍历该周期持仓股）
-3. 因子 f 该周期贡献 = β_f × mean(score_f over holdings)
-4. 跨周期累加得全程各因子贡献，再算占比
-
-为什么截面回归而非分组：因子间相关（size 与 value 在小盘池正相关），回归能控制相关性给独立贡献；
-分组会把相关因子的贡献重复计算。
-
-参数以 multifactor 配置为基础，可使用命令行选项覆盖。
+对收益和各因子评分均有效的股票拟合带截距的截面回归。
+每项贡献为斜率乘同一批股票的该项平均评分，截距单独留出。
+跨期汇总只统计能唯一估计各项贡献的周期，不分解扣费后的账户超额收益。
 """
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import copy
 
 import numpy as np
@@ -100,7 +89,10 @@ def _accrue_returns(owners: dict, legs: list[dict]) -> None:
         for account in owners.values():
             if symbol in account:
                 growth = account[symbol]["period_ret"]
-                growth[symbol] = growth.get(symbol, 1.0) * (1 + leg["ret"])
+                change = leg["ret"]
+                if change is None or change is pd.NA:
+                    change = np.nan
+                growth[symbol] = growth.get(symbol, 1.0) * (1 + change)
 
 
 def _build_periods(attrib: dict) -> list[dict]:
@@ -151,68 +143,84 @@ def _build_periods(attrib: dict) -> list[dict]:
     return [p for p in periods if p["period_ret"]]
 
 
-def _regress_period(period: dict) -> dict:
-    """
-    单周期截面回归：r_i = α + Σ β_f · score_{f,i} + ε
-    返回 {factor: β_f × mean(score_f)} 即各因子该周期收益贡献。
-    """
-    holdings = period["holdings"]
-    ret = period["period_ret"]
-    # 取所有股票都有收益和打分的交集
-    valid_syms = [s for s in holdings if s in ret]
-    if len(valid_syms) < 5:  # 样本太少不回归
-        return {}
-
-    factor_names = list(period["factor_scores"].keys())
-    # 构建设计矩阵 X[n_sym, n_factor] + 截距，y[n_sym]
+def _complete_samples(period: dict) -> np.ndarray:
+    """Return finite rows of scores and return, in holding order."""
+    columns = [*period["factor_scores"].values(), period["period_ret"]]
     rows = []
-    y = []
-    for s in valid_syms:
-        row = []
-        ok = True
-        for fn in factor_names:
-            sc = period["factor_scores"][fn].get(s)
-            if sc is None or (isinstance(sc, float) and np.isnan(sc)):
-                ok = False
-                break
-            row.append(sc)
-        if ok and s in ret:
+    for symbol in period["holdings"]:
+        row = [column.get(symbol) for column in columns]
+        if not any(value is None or value is pd.NA for value in row):
             rows.append(row)
-            y.append(ret[s])
-    if len(rows) < max(5, len(factor_names) + 2):
+    samples = np.asarray(rows, dtype=float).reshape(-1, len(columns))
+    return samples[np.isfinite(samples).all(axis=1)]
+
+
+def _regress_period(
+    period: dict, *, skipped: list[dict] | None = None
+) -> dict[str, float]:
+    """Fit equal-weight price returns and optionally record rejected fits."""
+    names = list(period["factor_scores"])
+    samples = _complete_samples(period)
+    required = max(5, len(names) + 2)
+
+    def skip(reason: str) -> dict[str, float]:
+        if skipped is not None:
+            skipped.append(
+                {
+                    "rebal_date": period["rebal_date"],
+                    "window": period["window"],
+                    "layer": period.get("layer"),
+                    "reason": reason,
+                    "n_valid": len(samples),
+                    "n_required": required,
+                }
+            )
         return {}
 
-    X = np.array(rows, dtype=float)
-    y = np.array(y, dtype=float)
-    # 标准化打分（截面 zscore）使 β 可比，并加截距
-    Xs = (X - X.mean(axis=0)) / (X.std(axis=0) + 1e-9)
-    Xa = np.column_stack([np.ones(len(Xs)), Xs])
+    if not names:
+        return skip("缺少因子评分")
+    if len(samples) < required:
+        return skip("样本不足")
+
+    scores = samples[:, :-1]
+    returns = samples[:, -1]
+    if np.any(scores.min(axis=0) == scores.max(axis=0)):
+        return skip("评分无变化")
+
+    # Keep the original zero and use the same units for slopes and means.
+    # Scaling before the solve also protects very small and very large scores.
+    scaled = scores / np.max(np.abs(scores), axis=0)
+    design = np.column_stack((np.ones(len(samples)), scaled))
+    # Shifting returns affects only the intercept. A constant return now
+    # gives exactly zero slopes and cannot inflate the positive-period rate.
+    response = returns - returns[0]
     try:
-        beta, *_ = np.linalg.lstsq(Xa, y, rcond=None)
+        beta, _, rank, _ = np.linalg.lstsq(design, response, rcond=None)
     except np.linalg.LinAlgError:
-        return {}
-
-    # 因子贡献 = β_f × mean(标准化打分) = β_f × 0（zscore 均值为0）→ 改用原始打分均值
-    # 正确口径：贡献 = β_f × mean(原始 score_f over holdings)，β 来自 zscore 回归
-    contribs = {}
-    for j, fn in enumerate(factor_names):
-        orig = np.array([period["factor_scores"][fn].get(s, np.nan) for s in valid_syms], dtype=float)
-        orig = orig[~np.isnan(orig)]
-        if len(orig) == 0:
-            continue
-        contribs[fn] = beta[j + 1] * orig.mean()
-    return contribs
+        return skip("回归求解失败")
+    if rank < design.shape[1]:
+        return skip("评分线性相关")
+    contributions = beta[1:] * scaled.mean(axis=0)
+    if not np.isfinite(contributions).all():
+        return skip("回归贡献非有限")
+    return dict(zip(names, contributions.tolist(), strict=True))
 
 
-def run_attribution(cfg: dict, universe: str, read_only: bool = False, **wf_kwargs) -> dict:
-    """跑 walk-forward（开 attribution）并做截面回归归因。
+def run_attribution(
+    cfg: dict, universe: str, read_only: bool = False, **wf_kwargs: object
+) -> dict:
+    """运行走步回测并按有效评分周期汇总因子贡献。
 
-    基准自动跟随 universe（csi500/csi_all→csi300 宽基对比、csi1000→csi1000 同池对比），
-    与 compare_strategies.py 的场景定义保持一致，避免基准错配导致超额收益失真。
-    csi_all（全市场）对 csi300 宽基对比，不与选股池同构（否则超额恒 0）。
+    Args:
+        cfg: 包含 multifactor 的配置，基准沿用配置或默认值。
+        universe: 用于选股的股票池，csi1000 使用同池基准。
+        read_only: 为真时仅读取已有缓存。
+        **wf_kwargs: 传给走步回测的其他选项。
 
-    read_only: True = walk-forward 取数走 cache-only（场景级进程并行 worker 用，预热后杜绝并发写）。
-        默认 False。见 plans 点3。
+    Returns:
+        result 保留回测原始结果。若有跳过的回归，skipped_periods 记录
+        评分日期、窗口、层、原因和样本数。至少一期有效时另含 n_periods
+        和按因子统计的 summary，贡献以小数收益率表示。
     """
     c = copy.deepcopy(cfg)
     c["multifactor"]["universe"] = universe
@@ -230,22 +238,29 @@ def run_attribution(cfg: dict, universe: str, read_only: bool = False, **wf_kwar
         print("无法构建调仓周期")
         return {"result": res}
 
-    # 逐周期回归
+    report = {"result": res}
+    skipped: list[dict] = []
     per_period = []
-    for p in periods:
-        c_ = _regress_period(p)
-        if c_:
-            per_period.append({"rebal_date": p["rebal_date"], "window": p["window"], "contrib": c_})
+    for period in periods:
+        contributions = _regress_period(period, skipped=skipped)
+        if contributions:
+            per_period.append(contributions)
 
+    if skipped:
+        report["skipped_periods"] = skipped
+        counts = Counter(item["reason"] for item in skipped)
+        details = "，".join(
+            f"{reason} {count} 期" for reason, count in counts.items()
+        )
+        print(f"跳过 {len(skipped)} 期回归（{details}）")
     if not per_period:
-        print("无周期通过回归（样本不足）")
-        return {"result": res}
+        print("无周期通过回归")
+        return report
 
-    # 聚合：各因子全程平均贡献 + 周期数 + 正贡献占比
-    factor_names = sorted({fn for pp in per_period for fn in pp["contrib"]})
+    factor_names = sorted({name for row in per_period for name in row})
     summary = {}
     for fn in factor_names:
-        vals = [pp["contrib"][fn] for pp in per_period if fn in pp["contrib"]]
+        vals = [row[fn] for row in per_period if fn in row]
         summary[fn] = {
             "mean_contrib": float(np.mean(vals)),
             "sum_contrib": float(np.sum(vals)),
@@ -273,7 +288,7 @@ def run_attribution(cfg: dict, universe: str, read_only: bool = False, **wf_kwar
     for fn in sorted(summary, key=lambda x: -abs(summary[x]["mean_contrib"])):
         print(f"    {fn:<12} {abs(summary[fn]['mean_contrib'])/tot:>6.1%}", flush=True)
     print("=" * 70, flush=True)
-    return {"result": res, "summary": summary, "n_periods": len(per_period)}
+    return {**report, "summary": summary, "n_periods": len(per_period)}
 
 
 def main():

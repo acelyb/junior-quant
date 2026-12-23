@@ -73,7 +73,9 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 
 按[评分归属规则](../../docs/backtest.md#哪次评分获得持有期收益)检查开盘前后的收益。隔夜收益先计入原持仓，再按实际执行的目标更新评分。连续入选即使没有成交也应切换评分。分层按层名核对 `layer_executions`，避免用合并持仓推断某一层的退出时间。旧记录缺少执行依据时用相同输入复跑，保留原报告。
 
-离线验证使用 `python -m unittest tests.test_stock_attribution tests.test_window_continuity tests.test_layered_valuation`。
+按[因子贡献规则](../../docs/backtest.md#每个因子贡献了多少收益)核对回归和均值使用同一批有效股票。先查 `skipped_periods` 中的样本数、常数列或线性相关等原因，再比较各因子的有效期数和平均贡献。缺少 `summary` 时不要填零。旧报告需保留，跨版本比较用相同输入重算。
+
+离线验证使用 `python -m unittest tests.test_stock_regression tests.test_stock_attribution tests.test_window_continuity tests.test_layered_valuation`。
 
 ## 分层股票走步核对
 
