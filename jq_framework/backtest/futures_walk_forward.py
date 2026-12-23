@@ -40,6 +40,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from jq_framework.backtest import windowing
 from jq_framework.backtest.walk_forward import _segment_dates, _stats
 from jq_framework.data.fetchers import fetcher
 from jq_framework.data.fetchers import snapshot
@@ -664,8 +665,8 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
                     非调仓日沿用上期已执行权重、不计成本。None → 用 config futures.rebalance_days。
     attribution: 开启后按 factor_legs 记录各因子虚拟净值。
         factor_stats 按因子名返回全样本统计。缺失的三个预设项保留空字典。
-    train_days/test_days/step_days: 显式样本外分窗。三者都给定（或至少 train+test）
-        时，用 walk_forward._segment_dates 切窗，各 test 段独立跑后拼接成
+    train_days/test_days/step_days: 均省略时跑全样本。分窗时须同时提供训练期和
+        测试期，步长默认等于测试期，所有天数须为正整数。各测试段独立跑后拼接成
         **全样本外 NAV**（每段从纯 test 起点、状态全新——含策略实例逐段重建，
         0c 段首状态重置；train 段只作信号的历史预热，无参数拟合）。
         显式分窗时 per_window 包含每个完整测试窗。未分窗时返回空列表。
@@ -674,6 +675,7 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
         复核用——carry 缓存过期走的是 2018 起逐日全量重拉（数小时网络），
         复核跑基准不应触发；数据截至缓存末日（如 2026-09-23）。
     """
+    lengths = windowing.optional_days(train_days, test_days, step_days)
     fut = cfg.get("futures", {})
     # 第零步契约激活：contract=None → 读 config futures.contract（缺省 X0 零回归）；
     # 显式入参（各 CLI --contract）优先。此前该键全仓无消费者。
@@ -826,10 +828,8 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
 
     # 逐日滚动回测主体：默认一段（全轴）/ 显式分窗（各 test 段独立 + 拼接）
     seg_results = []
-    windowing = train_days is not None and test_days is not None
-    if windowing and train_days and test_days:
-        windows = _segment_dates(dates, train_days, test_days,
-                                 step_days or test_days)
+    if lengths is not None:
+        windows = _segment_dates(dates, *lengths)
         if not windows:
             raise RuntimeError(
                 f"分窗切片为空：train={train_days} test={test_days} 超过数据长度 {len(dates)}")
@@ -967,6 +967,7 @@ def main():
     parser.add_argument("--out-dir", default="reports",
                         help="产物根目录（默认 reports/；pipeline 透传 run-tag 子目录）")
     args = parser.parse_args()
+    windowing.check_cli(parser, args)
     cfg = load_config(args.config)
     # 若 futures.risk 未配 max_leverage，用 1.0 预算兜底
     result = run_futures_portfolio(cfg, args.strategy, contract=args.contract,

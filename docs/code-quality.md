@@ -52,7 +52,7 @@ python -m coverage report
 |---|---|
 | [公开守卫](../scripts/guard_public.py) | 检查新增和修改的文件路径与正文。新文档先核对公开范围，再更新索引和允许清单 |
 | [增量检查](../scripts/check_quality.sh) | diff-quality 按 Ruff 报告的行号筛选新增和修改行。新文件及重命名目标还要整文件通过 Ruff、格式和 mypy 检查 |
-| `python -m mypy` | 固定检查配置中列出的 10 个文件。跳过未列出的导入实现，忽略缺失的导入类型信息 |
+| `python -m mypy` | 固定检查配置中列出的 11 个文件。跳过未列出的导入实现，忽略缺失的导入类型信息 |
 | pytest 与 coverage.py | pytest 兼容现有 unittest 用例。失败的测试拦截 PR 检查，覆盖率统计 `jq_framework` 的语句和分支，暂不设最低值 |
 
 Ruff 覆盖行宽、命名、导入顺序、类型标注和文档字符串等规则。错误定位在未改动行时可能漏报。审查时按 [Google Python 规范](../skills/jq-workflow/SKILL.md#google-python-编码与审查规范)复核接口、异常处理和资源释放。用 `ruff format --diff 文件路径` 预览格式差异，避免重排无关代码。
@@ -88,6 +88,12 @@ python -m mypy jq_framework
 [历史信号对账](signals.md#如何核对历史信号)用信号日关联开盘后持仓。用 `python -m unittest tests.test_signal_evidence tests.test_ml_history_gate tests.test_stock_open` 离线检查拒单空仓、缺报价留仓和缺执行记录。
 
 [股票开盘执行器](backtest.md#开盘时哪些钱能买入)已纳入 mypy 检查。[现金账测试](../tests/test_stock_open_accounting.py)按成交明细独立核对现金、持仓和手续费。[缺价测试](../tests/test_stock_open_missing.py)检查两种缺值表示下的风控、成交和收益。
+
+## 走步分窗参数
+
+基线 `5521857` 中，步长为零可能导致股票回测不断添加同一窗口，期货组合也可能把零步长当成默认值。只提供训练期或测试期时，期货组合可能直接跑全样本。现行规则见[走步窗口如何衔接](backtest.md#走步窗口如何衔接)。
+
+运行 `python -m unittest tests.test_window_parameters tests.test_walk_forward_windows tests.futures.test_futures_failures`。测试在第一次非法切片时立即中止，避免旧实现持续分配内存。种子 8131 的算例先枚举所有能放下完整测试期的起点，再按步长抽取，逐窗比对训练和测试日期。期货另核对省略步长与显式指定测试期长度的结果。
 
 ## 无模型窗口的清仓与拒单
 
