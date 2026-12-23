@@ -4,9 +4,8 @@
 回答："样本外超额收益里，每个因子各贡献多少？" —— 特别要看 size 因子是否一家独大。
 
 算法（Brinson 式截面回归）：
-1. 从 walk_forward 的 attribution_log 取每个调仓日各 directed 因子对持仓股的截面打分
-   + 每日各持仓股收益
-2. 以调仓周期为单元：持仓股在"建仓日→下一调仓日"的累计收益，对各因子在建仓日的打分做截面回归
+1. 从走步回测取收盘评分、次日开盘委托和实际持仓，以及隔夜和日内收益。
+2. 按开盘持仓划分评分周期，用个股持有期收益对收盘评分做截面回归。
    r_i = α + Σ β_f · score_{f,i} + ε   （i 遍历该周期持仓股）
 3. 因子 f 该周期贡献 = β_f × mean(score_f over holdings)
 4. 跨周期累加得全程各因子贡献，再算占比
@@ -19,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import copy
 
 import numpy as np
@@ -34,60 +34,121 @@ def _base_cfg(path: str) -> dict:
         return yaml.safe_load(f)
 
 
+def _opening_books(attrib: dict) -> list[dict]:
+    """Pair submitted names with actual positions after each opening auction."""
+    if "layer_executions" in attrib:
+        return attrib["layer_executions"]
+    orders = {
+        row["date"]: row["weights"]
+        for row in attrib.get("rebalance_orders", ())
+    }
+    books = []
+    for execution in attrib.get("rebalance_executions", ()):
+        date = execution["date"]
+        if date not in orders:
+            raise ValueError("缺少调仓日的开盘委托，请重新运行走步回测")
+        books.append(
+            {
+                "date": date,
+                "signal_date": execution["signal_date"],
+                "targets": [s for s, w in orders[date].items() if w > 0],
+                "holdings": list(execution["weights"]),
+            }
+        )
+    if not books:
+        raise ValueError("缺少开盘持仓记录，请开启归因重新运行走步回测")
+    return books
+
+
+def _apply_open(
+    book: dict, scores: dict, owners: dict, periods: list[dict]
+) -> None:
+    """Change attribution only for names actually held in this account."""
+    layer = book.get("layer")
+    held = set(book["holdings"])
+    # A blocked sale remains under its old score, including during liquidation.
+    previous = owners.get(layer, {})
+    current = {s: p for s, p in previous.items() if s in held}
+    owners[layer] = current
+    signal = book["signal_date"]
+    if signal is None:
+        return
+
+    selected = [s for s in book["targets"] if s in held]
+    if not selected:
+        return
+    # A new target without recorded scores cannot inherit an older score.
+    score = scores.get((signal, layer))
+    if score is None:
+        for symbol in selected:
+            current.pop(symbol, None)
+        return
+    period = {
+        **score,
+        "holdings": selected,
+        "period_ret": {},
+    }
+    periods.append(period)
+    for symbol in selected:
+        current[symbol] = period
+
+
+def _accrue_returns(owners: dict, legs: list[dict]) -> None:
+    """Apply one phase to every layer that actually held each stock."""
+    for leg in legs:
+        symbol = leg["symbol"]
+        for account in owners.values():
+            if symbol in account:
+                growth = account[symbol]["period_ret"]
+                growth[symbol] = growth.get(symbol, 1.0) * (1 + leg["ret"])
+
+
 def _build_periods(attrib: dict) -> list[dict]:
-    """
-    把 attribution_log 整理成"调仓周期"单元。
+    """Group unweighted price returns by the score active in each layer.
 
-    每个周期 = 一个调仓日(建仓日) + 到下一调仓日前的所有交易日。
-    返回 [{rebal_date, window, factor_scores: {factor: {sym: score}}, holdings: [sym],
-           daily: [(date, {sym: ret})], period_ret: {sym: cumret}}, ...]
+    The signal date and window refer to the close that produced the ranking.
+    The outgoing score earns the overnight return up to the next open. The
+    incoming score earns the intraday return even if no shares change hands.
     """
-    # 空档前收盘的普通目标会撤销，保留原始评分供审计，延续此前的持仓周期。
-    expired = set(attrib.get("pre_gap_closes", ()))
-    sel = pd.DataFrame(
-        row for row in attrib["selection_scores"] if row["date"] not in expired
-    )
-    ret = pd.DataFrame(attrib["daily_returns"])
-    if sel.empty or ret.empty:
+    if not attrib["selection_scores"] or not attrib["daily_returns"]:
         return []
+    scores: dict = {}
+    for row in attrib["selection_scores"]:
+        key = (row["date"], row.get("layer"))
+        score = scores.setdefault(
+            key,
+            {
+                "rebal_date": row["date"],
+                "window": row["window"],
+                "factor_scores": {},
+            },
+        )
+        if "layer" in row:
+            score["layer"] = row["layer"]
+        score["factor_scores"][row["factor"]] = row["selected_scores"]
 
-    # 调仓日（去重，同一天多因子记录只取日期）
-    rebal_dates = sorted(sel["date"].unique())
-    # 每个调仓日的因子打分表：{factor: {sym: score}}
-    factor_scores_by_date = {}
-    holdings_by_date = {}
-    for d in rebal_dates:
-        sub = sel[sel["date"] == d]
-        fs = {}
-        held = None
-        for _, row in sub.iterrows():
-            fs[row["factor"]] = row["selected_scores"]
-            held = list(row["selected_scores"].keys())
-        factor_scores_by_date[d] = fs
-        holdings_by_date[d] = held or []
+    # Include opens without a price leg, such as a rejected buy or a halt.
+    sessions: dict = defaultdict(lambda: defaultdict(list))
+    for book in _opening_books(attrib):
+        sessions[book["date"]]["open"].append(book)
+    for leg in attrib["daily_returns"]:
+        if leg.get("phase") not in ("overnight", "intraday"):
+            raise ValueError("收益时段必须是 overnight 或 intraday")
+        sessions[leg["date"]][leg["phase"]].append(leg)
 
-    # 按窗口归属切周期：每个调仓日到下一调仓日(不含)为一周期的持有期
-    periods = []
-    for i, d in enumerate(rebal_dates):
-        d_next = rebal_dates[i + 1] if i + 1 < len(rebal_dates) else None
-        # 该周期内的交易日收益：date > d 且 (d_next is None or date < d_next)
-        mask = ret["date"] > d
-        if d_next is not None:
-            mask &= ret["date"] < d_next
-        period_ret = ret[mask]
-        if period_ret.empty:
-            continue
-        # 每只股票周期内累计收益 = ∏(1+r_t) - 1
-        cum = (period_ret.assign(g=1 + period_ret["ret"])
-               .groupby("symbol")["g"].prod() - 1).to_dict()
-        win = period_ret["window"].iloc[0]
-        periods.append({
-            "rebal_date": d, "window": win,
-            "factor_scores": factor_scores_by_date[d],
-            "holdings": holdings_by_date[d],
-            "period_ret": cum,
-        })
-    return periods
+    periods: list[dict] = []
+    owners: dict = {}
+    for date in sorted(sessions):
+        session = sessions[date]
+        _accrue_returns(owners, session["overnight"])
+        for book in session["open"]:
+            _apply_open(book, scores, owners, periods)
+        _accrue_returns(owners, session["intraday"])
+
+    for period in periods:
+        for symbol in period["period_ret"]:
+            period["period_ret"][symbol] -= 1.0
+    return [p for p in periods if p["period_ret"]]
 
 
 def _regress_period(period: dict) -> dict:

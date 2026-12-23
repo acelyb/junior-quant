@@ -331,9 +331,16 @@ class WindowContinuityTest(unittest.TestCase):
                 tape = result["attribution_log"]
                 self.assertEqual(tape["selection_scores"][2]["selected"], ["B"])
                 periods = attribution._build_periods(tape)
-                self.assertEqual(len(periods), 1)
-                self.assertEqual(periods[0]["holdings"], ["A"])
-                self.assertEqual(periods[0]["rebal_date"], frame.date[1])
-                self.assertAlmostEqual(
-                    periods[0]["period_ret"]["A"], 0.08, delta=_TOL
+                # 每次实际执行都开启周期，空档前被撤销的 B 不在其中。
+                self.assertEqual(
+                    [p["rebal_date"] for p in periods],
+                    frame.date.iloc[[0, 1, 5, 6]].tolist(),
                 )
+                for period, gain in zip(
+                    periods, [0.0, 0.08, 0.0, 0.0], strict=True
+                ):
+                    self.assertEqual(period["holdings"], ["A"])
+                    self.assertEqual(list(period["period_ret"]), ["A"])
+                    self.assertAlmostEqual(
+                        period["period_ret"]["A"], gain, delta=_TOL
+                    )
