@@ -160,6 +160,71 @@ class FuturesFailureTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "分窗切片为空"):
             run(test_days=9)
 
+    def test_overlapping_windows_share_only_a_price_anchor(self) -> None:
+        """Reconcile each stream with seven distinct close-to-close moves."""
+        self.strategy.factor_legs = {"tsmom": self.strategy}
+        self.strategy.on_bar.return_value = SimpleNamespace(direction="long")
+        dates = pd.date_range("2024-01-06", periods=7).tolist()
+        for step, lengths in ((1, [1, 1, 1, 1, 3]), (2, [2, 2, 3])):
+            with self.subTest(step=step):
+                result = engine.run_futures_portfolio(
+                    self.cfg,
+                    "demo",
+                    train_days=4,
+                    test_days=4,
+                    step_days=step,
+                    read_only=True,
+                    weight_method="equal",
+                    attribution=True,
+                    verbose=False,
+                )
+                windows = result["per_window"]
+                self.assertEqual([w["n_days"] for w in windows], lengths)
+                for key in (
+                    "nav_df",
+                    "turnover_series",
+                    "cost_series",
+                    "margin_series",
+                ):
+                    self.assertEqual(result[key]["date"].tolist(), dates)
+                self.assertEqual(result["weights_log"]["A"], [1.0] * 7)
+                legs = [row for w in windows for row in w["factor_attr_log"]]
+                self.assertEqual([row["date"] for row in legs], dates)
+                for i, nav in enumerate(result["nav_df"]["nav"], start=105):
+                    self.assertAlmostEqual(nav, i / 104, delta=1e-13)
+                for stats in (result["stats"], result["factor_stats"]["tsmom"]):
+                    self.assertEqual(stats["n_days"], 7)
+                    self.assertAlmostEqual(
+                        stats["total_return"], 7 / 104, delta=1e-13
+                    )
+                    self.assertAlmostEqual(
+                        stats["bench_total"], 7 / 104, delta=1e-13
+                    )
+
+    def test_overlap_charges_one_entry_per_independent_window(self) -> None:
+        """A new account pays commission only on its first return date."""
+        self.cfg["futures"]["cost"] = {"commission": 0.01}
+        self.strategy.on_bar.return_value = SimpleNamespace(direction="long")
+        result = engine.run_futures_portfolio(
+            self.cfg,
+            "demo",
+            train_days=4,
+            test_days=4,
+            step_days=2,
+            read_only=True,
+            weight_method="equal",
+            verbose=False,
+        )
+        self.assertEqual(
+            result["cost_series"]["cost"].tolist(),
+            [0.01, 0, 0.01, 0, 0.01, 0, 0],
+        )
+        self.assertAlmostEqual(
+            result["stats"]["total_return"],
+            111 / 104 * 0.99**3 - 1,
+            delta=1e-13,
+        )
+
     def test_window_returns_chain_without_changing_local_values(self) -> None:
         """Each factor compounds its own window returns independently."""
         self.strategy.on_bar.return_value = SimpleNamespace(direction="long")
@@ -214,7 +279,9 @@ class FuturesFailureTest(unittest.TestCase):
             single["factor_stats"]["tsmom"], result["factor_stats"]["tsmom"]
         )
 
-    def _compare_card(self, prices: list[float]) -> pd.DataFrame:
+    def _compare_card(
+        self, prices: list[float], step: int = 10
+    ) -> pd.DataFrame:
         """Run both public entry points with identical offline inputs."""
         self.cfg["strategies"]["triple_factor_cta"] = {}
         self.cfg["futures"]["factor_health"] = {
@@ -239,12 +306,12 @@ class FuturesFailureTest(unittest.TestCase):
             attribution=True,
             train_days=20,
             test_days=10,
-            step_days=10,
+            step_days=step,
             read_only=True,
             verbose=False,
         )
         card = health.health_card(
-            self.cfg, 20, 10, 10, "X0", "equal", read_only=True
+            self.cfg, 20, 10, step, "X0", "equal", read_only=True
         ).set_index("factor")
         self.assertEqual(set(card.index), {"tsmom", "custom"})
         for name in ("tsmom", "custom"):
@@ -257,6 +324,14 @@ class FuturesFailureTest(unittest.TestCase):
             )
             self.assertAlmostEqual(card.at[name, "oos_sharpe"], stats["sharpe"])
         return card
+
+    def test_card_counts_overlapping_returns_once(self) -> None:
+        """Three overlapping ten-day windows span 19 return dates."""
+        card = self._compare_card([100 * 1.01**i for i in range(40)], step=5)
+        self.assertEqual(card.at["tsmom", "windows"], 3)
+        self.assertAlmostEqual(
+            card.at["tsmom", "oos_total"], 1.01**19 - 1, delta=1e-13
+        )
 
     def test_card_compounds_all_windows_before_loss_cutoff(self) -> None:
         """Four moderate losses can jointly cross the existing loss cutoff."""

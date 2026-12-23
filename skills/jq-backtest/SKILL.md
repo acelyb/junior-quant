@@ -11,9 +11,11 @@ description: 使用 junior-quant 的固定方向组合或走步回测引擎做�
 
 ## 先检查分窗参数
 
-按[分窗规则](../../docs/backtest.md#走步窗口如何衔接)核对训练期、测试期和步长，三者均用正整数。连续回放时显式设置 `step_days=test_days`。期货组合跑全样本时省略全部三项，分窗时同时传入训练期和测试期。股票走步、健康卡和流水线的命令行各有固定默认值。
+按[分窗规则](../../docs/backtest.md#走步窗口如何衔接)核对训练期、测试期和步长，三者均用正整数。需要测试窗首尾相接时显式设置 `step_days=test_days`。期货组合跑全样本时省略全部三项，分窗时同时传入训练期和测试期。股票走步、健康卡和流水线的命令行各有固定默认值。
 
-收到参数错误时先核对选项，避免用零表示省略。若提示分窗切片为空，再查日期范围和样本外起点。离线检查可运行 `python -m unittest tests.test_window_parameters tests.test_walk_forward_windows tests.futures.test_futures_failures`。
+股票先查 `window_reports`，逐窗核对实际结算日数和 `gap_days`。重叠日按新窗口检查收盘信号，空档期检查风控和待卖。期货逐窗扣除价格基点，核对 `per_window` 的收益日期。两条路径都要检查净值日期严格递增，发现重复时回查原始分窗和成交，禁止直接对净值文件去重。
+
+收到参数错误时先核对选项，避免用零表示省略。若提示分窗切片为空，再查日期范围和样本外起点。离线检查可运行 `python -m unittest tests.test_window_parameters tests.test_window_continuity tests.test_walk_forward_windows tests.futures.test_futures_failures`。
 
 ## 纯离线示例
 

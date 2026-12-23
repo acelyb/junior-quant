@@ -15,8 +15,15 @@ def _metrics(closes):
     return path[-1] - 1.0, path[-1] ** (252 / len(returns)) - 1.0, drawdown, sharpe
 
 
-def closing_nav_stats(nav_series, bench_series):
-    """Both series contain post-settlement closes, each starting from 1 before day one."""
+def closing_nav_stats(
+    nav_series: list[dict] | pd.DataFrame,
+    bench_series: list[dict] | pd.DataFrame,
+) -> dict:
+    """Measure aligned daily closes, starting from unit capital before day one.
+
+    Raises:
+        ValueError: Sessions differ, repeat or run backwards.
+    """
     nav = pd.DataFrame(nav_series)
     bench = pd.DataFrame(bench_series)
     if len(nav) != len(bench):
@@ -24,8 +31,11 @@ def closing_nav_stats(nav_series, bench_series):
     if nav.empty:
         return dict(total_return=0., ann_return=0., bench_total=0., bench_ann=0., excess_annual=0.,
                     max_drawdown=0., sharpe=0., bench_sharpe=0., n_days=0)
-    if not pd.Index(nav['date']).equals(pd.Index(bench['date'])):
+    sessions = pd.Index(nav["date"])
+    if not sessions.equals(pd.Index(bench["date"])):
         raise ValueError('Portfolio and benchmark dates must align')
+    if not sessions.is_monotonic_increasing or not sessions.is_unique:
+        raise ValueError("Closing dates must be strictly increasing")
     total, annual, drawdown, sharpe = _metrics(nav['nav'].to_numpy(dtype=float))
     bench_total, bench_annual, _, bench_sharpe = _metrics(bench['nav'].to_numpy(dtype=float))
     return dict(total_return=total, ann_return=annual, bench_total=bench_total, bench_ann=bench_annual,
