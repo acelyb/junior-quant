@@ -133,6 +133,33 @@ class FuturesFailureTest(unittest.TestCase):
         self.assertIn("换月", " ".join(logs.output))
         self.assertFalse(result["nav_df"].empty)
 
+    def test_optional_step_uses_test_length_only_when_omitted(self) -> None:
+        """A two-length request yields adjacent complete test periods."""
+
+        def run(**options: int) -> dict:
+            return engine.run_futures_portfolio(
+                self.cfg,
+                "demo",
+                train_days=4,
+                read_only=True,
+                weight_method="equal",
+                attribution=True,
+                verbose=False,
+                **options,
+            )
+
+        self.strategy.factor_legs = {"tsmom": self.strategy}
+        self.strategy.on_bar.return_value = SimpleNamespace(direction="long")
+        implicit = run(test_days=4)
+        explicit = run(test_days=4, step_days=4)
+        self.assertEqual(len(implicit["per_window"]), 2)
+        pd.testing.assert_frame_equal(
+            implicit["nav_df"], explicit["nav_df"], check_exact=True
+        )
+        self.assertEqual(implicit["per_window"], explicit["per_window"])
+        with self.assertRaisesRegex(RuntimeError, "分窗切片为空"):
+            run(test_days=9)
+
     def test_window_returns_chain_without_changing_local_values(self) -> None:
         """Each factor compounds its own window returns independently."""
         self.strategy.on_bar.return_value = SimpleNamespace(direction="long")

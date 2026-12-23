@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from jq_framework.backtest import windowing
 from jq_framework.backtest.walk_forward import run_walk_forward
 
 
@@ -224,6 +225,7 @@ def main():
     parser.add_argument("--top-n", type=int, default=None, help="覆盖 select.top_n（生产默认 20）")
     parser.add_argument("--buffer", type=int, default=None, help="覆盖 select.turnover_buffer（生产默认 4）")
     args = parser.parse_args()
+    windowing.check_cli(parser, args)
 
     cfg = _base_cfg(args.config)
     if args.weighting or args.rebalance_days or args.clamp_cap is not None or args.top_n or args.buffer:

@@ -23,17 +23,19 @@ stage（--stages comma 子集，默认全跑）：
 """
 from __future__ import annotations
 
-from jq_framework.config.loader import load_config
-
 import argparse
+from datetime import datetime
+from pathlib import Path
 import subprocess
 import sys
 import time
-from datetime import datetime
-from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from jq_framework.backtest import windowing
+from jq_framework.config.loader import load_config
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
 
 # stage → (帮助文本, 是否吃网络)
 STAGES = {
@@ -137,6 +139,7 @@ def main():
     parser.add_argument("--out-dir", default=None,
                         help="报告落盘根目录（默认 reports/；各 stage 产物放 --out-dir/<run-tag>/）")
     args = parser.parse_args()
+    windowing.check_cli(parser, args)
 
     args.config = Path(args.config)
     if not args.config.exists():

@@ -15,18 +15,16 @@
 """
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-
 import argparse
 from datetime import datetime
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pandas as pd
-import yaml
 
+from jq_framework.backtest import windowing
 from jq_framework.backtest.futures_walk_forward import run_futures_portfolio
 from jq_framework.data.fetchers.fetcher_futures import resolve_contract
 
@@ -64,6 +62,7 @@ def main():
                         help="样本外分窗：步进（默认=test-days，即无重叠滑窗）")
     parser.add_argument("--out", default=None, help="汇总 CSV 输出路径")
     args = parser.parse_args()
+    windowing.check_cli(parser, args)
 
     cfg = load_config(args.config)
     strats = (args.strategy.split(",") if args.strategy

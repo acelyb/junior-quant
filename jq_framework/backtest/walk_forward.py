@@ -40,7 +40,7 @@ from jq_framework.factors.composite import load_factor, composite_score, select_
 from jq_framework.factors.composite_ml import composite_score_ml
 from jq_framework.factors.ml_diagnostics import summarize_ml_exposure
 from jq_framework.factors.ic import calc_factor_ic, ic_summary, _future_return
-from jq_framework.backtest import layered
+from jq_framework.backtest import layered, windowing
 from jq_framework.backtest.direction import DirectionPolicy, resolve_policy
 from jq_framework.risk.manager import RiskManager
 from jq_framework.risk.timing import MarketTimer
@@ -116,17 +116,19 @@ def _segment_dates(dates: list, train_days: int, test_days: int, step_days: int,
     step_days: 窗口滚动步长（test_days 则不重叠，<test_days 则测试段重叠）。
     返回: [(train_dates, test_dates), ...]
     """
+    train_days, test_days, step_days = windowing.validate_days(
+        train_days, test_days, step_days
+    )
     windows = []
     n = len(dates)
-    start = 0
+    first = 0
     if test_start is not None:
         first_test = bisect_left(dates, pd.Timestamp(test_start))
-        start = max(0, first_test - train_days)
-    while start + train_days + test_days <= n:
+        first = max(0, first_test - train_days)
+    for start in range(first, n - train_days - test_days + 1, step_days):
         train = dates[start:start + train_days]
         test = dates[start + train_days:start + train_days + test_days]
         windows.append((train, test))
-        start += step_days
     return windows
 
 
@@ -995,7 +997,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
 
     train_days: 训练段天数（约1年）
     test_days: 测试段天数（约3个月）
-    step_days: 滚动步长
+    step_days: 滚动步长。三个分窗参数均须为正整数。
     horizon: IC 计算的未来收益持有期
     oos_start: 可选的严格样本外起点。行情仍从 backtest.start 向前预热，
                但首个测试窗口从该日期或之后开始。缺省保持历史窗口语义。
@@ -1024,6 +1026,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         仅当调用方确认 intraday_filter.enabled 且 open_strength.enabled 时传入；
         本函数内部不再读 config 决定是否拉分钟数据（避免默认路径拉网开销），完全由调用方门控。
     """
+    train_days, test_days, step_days = windowing.validate_days(
+        train_days, test_days, step_days
+    )
     mf = cfg["multifactor"]
     universe = universe or mf["universe"]
     bt = mf["backtest"]
@@ -1049,6 +1054,12 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             "point_in_time 成分模式暂不与 ml_train_universe、ml_dynamic_pool 或 "
             "universe_expansion 组合。先用单一带日期成分池完成 PIT 对账，避免训练域和选股域"
             "混用不同时间口径。")
+    # All data sources use the same calendar warmup before the first fetch.
+    start_date = pd.Timestamp(bt["start"])
+    try:
+        start_dt = start_date - pd.Timedelta(days=int(train_days * 1.6))
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("train_days 超出可用的行情预热日期范围") from exc
     bench_name = mf.get("benchmark", "csi300")
     # PIT 模式先读取回测覆盖期内的全部快照，并以各快照成员并集加载行情。
     # 这里使用日历日期建立 as-of 映射，实际选股只会查交易日键；不会把未来快照泄漏到更早日期。
@@ -1056,7 +1067,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     benchmark_timeline = None
     if pit_enabled:
         pit_dir = provenance_cfg.get("snapshot_dir", "data/constituent_snapshots")
-        pit_start = pd.Timestamp(bt["start"]) - pd.Timedelta(days=int(train_days * 1.6))
+        pit_start = start_dt
         sample_start = (wf_cfg.get("ml") or {}).get("sample_start")
         oos = bt.get("oos_start") or wf_cfg.get("oos_start")
         if weighting in ("ml", "ridge") and sample_start is not None and oos is not None:
@@ -1112,8 +1123,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     pool_universe_syms: list[str] = []
     if dynamic_pool_enabled:
         from jq_framework.data.fetchers.fetcher import list_cached_symbols
-        train_start_key = (pd.Timestamp(bt["start"])
-                           - pd.Timedelta(days=int(train_days * 1.6))).strftime("%Y-%m-%d")
+        train_start_key = start_dt.strftime("%Y-%m-%d")
         pool_universe_syms = list_cached_symbols(start=train_start_key)
         if not pool_universe_syms:
             raise ValueError(
@@ -1142,8 +1152,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         from jq_framework.factors.universe_expansion import parse_expansion_cfg
         if parse_expansion_cfg(exp_cfg) is None:
             raise ValueError(f"universe_expansion 配置非法（top_n 须为正整数）：{exp_cfg}")
-        train_start_key = (pd.Timestamp(bt["start"])
-                           - pd.Timedelta(days=int(train_days * 1.6))).strftime("%Y-%m-%d")
+        train_start_key = start_dt.strftime("%Y-%m-%d")
         expansion_syms = list_cached_symbols(start=train_start_key)
         if not expansion_syms:
             raise ValueError(
@@ -1161,8 +1170,6 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     all_syms = sorted(set(syms + bench_syms))
     if ml_train_pool:
         all_syms = sorted(set(all_syms) | ml_train_pool)  # 宽池只加载进 valid 供 ML 训练读
-    # 训练段需要更早的数据，往前多拉 train_days 天
-    start_dt = pd.Timestamp(bt["start"]) - pd.Timedelta(days=int(train_days * 1.6))
     price_dfs = get_batch_daily(all_syms, start=start_dt.strftime("%Y-%m-%d"),
                                 progress=verbose, read_only=read_only, skip_missing=skip_missing)
 
@@ -2191,6 +2198,7 @@ def main():
     parser.add_argument("--step-days", type=int, default=63)
     parser.add_argument("--horizon", type=int, default=10)
     args = parser.parse_args()
+    windowing.check_cli(parser, args)
     cfg = load_config(args.config)
     run_walk_forward(cfg, universe=args.universe, train_days=args.train_days,
                      test_days=args.test_days, step_days=args.step_days,

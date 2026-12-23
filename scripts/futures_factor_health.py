@@ -15,16 +15,14 @@ from pathlib import Path
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(ROOT)) if str(ROOT) not in sys.path else None
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np
 import pandas as pd
-import yaml
 
-from jq_framework.config.loader import load_config
+from jq_framework.backtest import windowing
 from jq_framework.backtest.futures_walk_forward import run_futures_portfolio
+from jq_framework.config.loader import load_config
 from jq_framework.data.fetchers.fetcher_futures import resolve_contract
 
 # 因子池从配置读取，不在此硬编码。
@@ -333,6 +331,9 @@ def health_card(cfg: dict, train_days: int, test_days: int, step_days: int,
     默认套件缺少因子或没有分窗结果时返回空表，命令行跳过写盘。
     read_only：cache-only 不拉网（复核跑法；默认 False 与历史行为一致）。
     """
+    train_days, test_days, step_days = windowing.validate_days(
+        train_days, test_days, step_days
+    )
     # 1) 收集全因子跨窗序列 + 单跑卡
     #    因子池来自配置（futures.factor_health），未配置时为空
     _factors, _extra_carriers = _factor_pool(cfg)
@@ -479,6 +480,7 @@ def main() -> None:
         "--out", type=Path, help="新报告路径，已有文件将拒绝覆盖"
     )
     args = parser.parse_args()
+    windowing.check_cli(parser, args)
 
     filename = "futures_factor_health.csv"
     if args.suite == _SUITE_TSMOM_ENS:

@@ -9,6 +9,12 @@ description: 使用 junior-quant 的固定方向组合或走步回测引擎做�
 
 在仓库根目录使用带 `ml` 依赖的 Python。先固定标的池、日期、费用、训练天数、测试天数、滚动步长和标签跨度。`horizon` 控制标签跨度，单层常规调仓周期由 `multifactor.select` 控制。启用分层后逐层核对 `multifactor.layers`。
 
+## 先检查分窗参数
+
+按[分窗规则](../../docs/backtest.md#走步窗口如何衔接)核对训练期、测试期和步长，三者均用正整数。连续回放时显式设置 `step_days=test_days`。期货组合跑全样本时省略全部三项，分窗时同时传入训练期和测试期。股票走步、健康卡和流水线的命令行各有固定默认值。
+
+收到参数错误时先核对选项，避免用零表示省略。若提示分窗切片为空，再查日期范围和样本外起点。离线检查可运行 `python -m unittest tests.test_window_parameters tests.test_walk_forward_windows tests.futures.test_futures_failures`。
+
 ## 纯离线示例
 
 以下代码只替换成分和日线取数，用合成数据运行真实的走步引擎。示例 YAML 的日期在顶层 `backtest`，走步引擎读取 `multifactor.backtest`，因此在内存复制日期并设置示例合成方式和整数缓冲名额。
