@@ -79,27 +79,36 @@ def _need_carry(class_name: str) -> bool:
     return class_name in _CARRY_CLASSES
 
 
-def _roi_series(df: pd.DataFrame) -> pd.Series:
-    """品种日收益序列（index=date）。用 settle(结算价) 计算 t-1→t，首行 NaN。
+def _price_history(df: pd.DataFrame, column: str) -> pd.Series:
+    """Carry forward only finite positive observations of one price type."""
+    values = pd.to_numeric(df[column], errors="coerce")
+    prices = pd.Series(
+        values.to_numpy(dtype=float, na_value=np.nan),
+        index=pd.to_datetime(df["date"]),
+    )
+    if not prices.index.is_monotonic_increasing or not prices.index.is_unique:
+        raise ValueError("Futures price dates must be strictly increasing")
+    return prices.where(np.isfinite(prices) & (prices > 0)).ffill()
 
-    口径：TSMOM 方向信号用 settle（_pick_price 优先 settle），若收益路径用 close
-    会与信号/保证金盯市口径脱节。故收益也切到 settle 版；settle 缺失/全 0 时
-    回退 close（脏数据防御，与 _pick_price 同思路）。
+
+def _roi_series(df: pd.DataFrame) -> pd.Series:
+    """Compute daily returns using the price source known at the prior close.
+
+    The first usable settlement anchors the next interval. The return on
+    the anchor date still uses closes, so the two price levels never mix.
+    A missing quote after the switch keeps the last valid settlement.
     """
-    if "settle" in df.columns:
-        s = pd.to_numeric(df["settle"], errors="coerce")
-        if s.notna().any() and (s.dropna() > 0).any():
-            # S2 脏值防护：零星 settle==0/负值(脏数据) 直接进 pct_change 会产出 -100%
-            # 假收益穿透生产 P&L（且 pct_change 遇 NaN 前值会把整段尾部也变 NaN）。
-            # 把 <=0 行**前向填充为上一个有效结算价** → 该行收益=0（视为无成交/不赌），
-            # 相邻行不受污染、尾部保持完好（close 回退路径同样处理）。
-            s = s.mask(s <= 0).ffill()
-            return pd.Series(s.values, index=pd.to_datetime(df["date"])).pct_change()
-    close = pd.to_numeric(df["close"], errors="coerce") if "close" in df.columns else None
-    if close is not None:
-        close = close.mask(close <= 0).ffill()
-        return pd.Series(close.values, index=pd.to_datetime(df["date"])).pct_change()
-    return df.set_index("date")["close"].pct_change()
+    if "settle" not in df:
+        return _price_history(df, "close").pct_change(fill_method=None)
+
+    settlements = _price_history(df, "settle")
+    returns = settlements.pct_change(fill_method=None)
+    if "close" not in df or settlements.empty or pd.notna(settlements.iloc[0]):
+        return returns
+    closes = _price_history(df, "close")
+    return returns.where(
+        settlements.shift(1).notna(), closes.pct_change(fill_method=None)
+    )
 
 
 def _realized_vol(roi: pd.Series, window: int) -> pd.Series:
@@ -125,23 +134,37 @@ def _make_weights(raw_dirs: dict[str, float], method: str,
     return {k: (budget / n) * (1 if raw_dirs[k] > 0 else -1) for k in active}
 
 
-def _decorr_vol_parity_weights(raw_dirs: dict[str, float], vols: dict[str, float],
-                               budget: float, roi_rets: dict[str, pd.Series],
-                               window: int = 60, min_vol: float = 0.05,
-                               ridge: float = 1e-6) -> dict[str, float]:
-    """相关感知的反波动权重：先用收益协方差白化(去相关)，再逆波动风险平价。
+def _decorr_vol_parity_weights(
+    raw_dirs: dict[str, float],
+    vols: dict[str, float],
+    budget: float,
+    roi_rets: dict[str, pd.Series],
+    window: int = 60,
+    min_vol: float = 0.05,
+    ridge: float = 1e-6,
+    *,
+    before: pd.Timestamp | None = None,
+) -> dict[str, float]:
+    """Estimate signed weights from a trailing panel of aligned returns.
 
-    参考 A股 composite._whiten(eigh 对 X'X 取 -1/2)——只借范式，不 import A股文件。
-    roi_rets: {var: 收益Series(index=date)}，取最近 window 日构成设计矩阵 X。
-    高相关簇(黑色系 RB/I/JM/J)被白化摊平，低相关品种获更多预算——
-    正面回应 docs §7 自承"有效独立下注仅 3-4 个"。
-
-    旁路可选（默认 weight_method 仍 vol_parity，62 测试/默认绩效零回归）。
+    The engine supplies an exclusive settlement date. Callers with an
+    already truncated panel may omit it. Take each instrument's trailing
+    observations before aligning dates, retaining the volatility-parity
+    fallback when the resulting common history is too short.
     """
     active = [k for k in raw_dirs if raw_dirs[k] != 0]
     if not active:
         return {}
-    df = pd.DataFrame({k: roi_rets[k].tail(window) for k in active})
+    history = {}
+    for name in active:
+        series = roi_rets[name]
+        # The price loader enforces strictly increasing dates. Slice once
+        # even when a contract has no observation on the settlement date.
+        end = (
+            len(series) if before is None else series.index.searchsorted(before)
+        )
+        history[name] = series.iloc[max(0, end - window) : end]
+    df = pd.DataFrame(history)
     X = df.to_numpy(dtype=float)
     X = X[~np.isnan(X).any(axis=1)]                        # 剔 NaN 行
     if X.shape[0] < max(10, len(active)):                  # 样本不足 → 回退 vol_parity
@@ -416,7 +439,7 @@ def _run_date_loop(
     这是 run_futures_portfolio 逐日循环体的**可复用窗口化版本**：dates 是
     任意连续日期子序列（默认=全轴），每次调用从 nav=1.0、空持仓、全新风控
     开始跑。首日只作价格基点。时序信号 on_bar 使用结算日之前的历史行情，
-    其中包含训练段。
+    其中包含训练段。展期数据和去相关权重的收益样本同样排除结算日及以后。
 
     样本外分窗：对每个 test 段独立调本函数（状态互不污染），再在调用方把
     各段 NAV 首尾拼接成「全样本外 NAV」——每段是纯 test，跨窗口不混调仓
@@ -464,11 +487,7 @@ def _run_date_loop(
         is_rebal = (days_since_rebal % rebalance_days == 0)
         for var in data:
             sub = data[var]
-            # S1 前视修复：信号只用 dt 之前（t-1 及以前）的 bar 判定 → 落 t-1 收盘，
-            # 赚 dt 当天已走完前的未来收益（T+1 口径）。原 `<= dt` 用 t 日当天 settle
-            # 判定信号、再去吃 dt 当天已实现收益 = 用 t 日收盘才知道的方向赚 t 日白天
-            # 的收益（同日前视）。改 `< dt` 后首日（t=1）bars_so_far 为空 → 持 hold。
-            # 归因层与主信号共用本 bars_so_far，一处修改两条路径（主信号+factor_attr）同步修正。
+            # Prices and auxiliary signals share the same cutoff.
             mask = sub["date"] < dt
             bars_so_far[var] = sub[mask]
         raw_dirs: dict[str, float] = {}
@@ -484,15 +503,17 @@ def _run_date_loop(
             cur = strat
             if hasattr(cur, "set_active_var"):
                 cur.set_active_var(var)
-            # carry 注入必须无条件（含空序列）：策略实例跨品种共享，跳过注入会让
-            # 无源品种的 carry 腿保留上一品种注入的序列——吃到邻序品种的展期信号，
-            # 且结果依赖品种遍历顺序。
-            # 空帧注入后 CarryStrategy.on_bar 判 empty → hold，与"无源=腿分 0"语义
-            # 一致；无列空帧（异常兜底形态）不切片原样注入。
-            if need_carry and var in carry_map:
-                cm = carry_map[var]
-                dfc = cm[cm["date"] <= dt] if (not cm.empty and "date" in cm.columns) else cm
-                cur.inject_carry(dfc) if hasattr(cur, "inject_carry") else None
+            # Reset even on an empty history: the strategy is shared by
+            # instruments and must not retain the previous one's signal.
+            if need_carry and hasattr(cur, "inject_carry"):
+                carry = carry_map.get(var)
+                if carry is None:
+                    carry = pd.DataFrame()
+                elif not carry.empty:
+                    if "date" not in carry:
+                        raise ValueError(f"{var} 展期数据缺少 date 列")
+                    carry = carry.loc[carry["date"] < dt]
+                cur.inject_carry(carry)
             # 信号计算失败不能当作主动空仓，否则会改变成交和归因。
             sig = cur.on_bar(bars)
             raw_dirs[var] = {"long": 1.0, "short": -1.0}.get(sig.direction, 0.0)
@@ -512,7 +533,8 @@ def _run_date_loop(
             vols_now = {k: (v if v and np.isfinite(v) else 0.0) for k, v in vols_now.items()}
             if weight_method == "decorr_vol_parity":
                 weights = _decorr_vol_parity_weights(
-                    raw_dirs, vols_now, budget, roi, window=60, min_vol=0.05)
+                    raw_dirs, vols_now, budget, roi, before=dt
+                )
             elif weight_method == "volparity_capped":
                 weights = _vol_parity_capped_weights(
                     raw_dirs, vols_now, budget, min_vol=0.05, cap=0.25)
