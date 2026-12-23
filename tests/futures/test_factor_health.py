@@ -46,7 +46,7 @@ def _vol_series(amp, n=80):
 
 
 def _ret_to_window(rets, start="2024-01-01"):
-    """日收益序列 → (date, nav) 单窗结构（cumprod 精确还原：pct_change(nav) ≡ rets）。"""
+    """以单位本金复利，首行记录首次结算后的净值。"""
     dates = pd.date_range(start, periods=len(rets), freq="B")
     nav = np.cumprod(1.0 + np.asarray(rets))
     return pd.DataFrame({"date": dates, "nav": nav})
@@ -114,62 +114,46 @@ class ReportOutputTest(unittest.TestCase):
 
 class ComboIrWeightTest(unittest.TestCase):
 
-    def _two_series(self):
-        """两因子：因子0 波动高、因子1 波动低，日期对齐。"""
-        dates = pd.date_range("2024-01-01", periods=100, freq="B")
-        hi = _vol_series(0.05)
-        lo = _vol_series(0.01)
-        return [hi, lo]
+    def test_higher_vol_gets_less_weight(self) -> None:
+        """The less volatile factor gets more weight after warm-up."""
+        returns = pd.DataFrame(
+            {
+                "hi": health._window_returns(_vol_series(0.05)),
+                "lo": health._window_returns(_vol_series(0.01)),
+            }
+        )
+        stable = health._inverse_vol_weights(returns, 30).iloc[50:]
+        self.assertTrue(np.all(stable["hi"] < stable["lo"]))
+        np.testing.assert_allclose(stable.sum(axis=1), 1.0, atol=1e-13, rtol=0)
 
-    def test_higher_vol_gets_less_weight(self):
-        """M8：1/σ 缩放，高波动腿权重 < 低波动腿 → 组合收益由低波腿主导。"""
-        s0, s1 = self._two_series()
-        # 直接构造 r（对齐日收益）验证权重语义
-        common = s0["date"]
-        r0 = s0.set_index("date")["nav"].pct_change()
-        r1 = s1.set_index("date")["nav"].pct_change()
-        r = pd.concat([r0, r1], axis=1, keys=["hi", "lo"]).iloc[10:].dropna()
-        vol = r.rolling(30, min_periods=8).std()
-        w = (1.0 / vol.replace(0, np.nan)).fillna(0.0)
-        w_row = w.div(w.sum(axis=1), axis=0)
-        # 滚动窗口稳定后（跳过前 ~40 热身期：低波腿 std 极小 → 1/σ 巨大、权重骤摆）：
-        # 高波腿权重恒小于低波腿
-        stable = w_row.iloc[40:]
-        self.assertTrue(np.all(stable["hi"] < stable["lo"]),
-                        "M8 反波权重：高波动腿权重应恒小于低波动腿")
-        self.assertTrue(np.allclose(stable.sum(axis=1), 1.0),
-                        "行内归一：稳定段每行权重和为 1")
-
-    def test_rolling_std_is_causal(self):
-        """M8 因果性：某一点权重只用其过去收益估计，不被未来波动影响。"""
-        dates = pd.date_range("2024-01-01", periods=90, freq="B")
-        x = np.arange(90)
-        # 前 30 天高波动、之后低波动 → 权重应随波动水平平移（低波期权重抬高）
-        ret = np.where(x < 30, 0.05 * np.sin(x / 2.0) + 0.05,
-                       np.sin((x - 30) / 2.0) * 0.005 + 0.005)
-        nav = 1.0 + np.cumsum(ret)
-        s = pd.DataFrame({"date": dates, "nav": nav})
-        r = s.set_index("date")["nav"].pct_change().dropna()
-        vol = r.rolling(30, min_periods=8).std()
-        w = (1.0 / vol.replace(0, np.nan)).fillna(0.0)
-        # 因果性：t=80 的权重只反映 ~50..80 的过去（低波期），t=35 反映高波期
-        w_early = w.iloc[35]
-        w_late = w.iloc[80]
-        self.assertGreater(w_late, w_early,
-                           "M8 因果滚动：低波期(后期) 1/σ 权重应显著高于高波期(前期)——"
-                           "若用样本内 std 则两点权重被全样本抹平、无此分层")
+    def test_rolling_std_is_causal(self) -> None:
+        """Volatility falls relative to a stable leg after the regime shift."""
+        days = np.arange(90)
+        high = 0.05 * np.sin(days / 2.0) + 0.05
+        low = 0.005 * np.sin((days - 30) / 2.0) + 0.005
+        returns = pd.DataFrame(
+            {
+                "changing": np.where(days < 30, high, low),
+                "stable": np.where(days % 2, 0.01, -0.01),
+            }
+        )
+        weights = health._inverse_vol_weights(returns, 30)
+        earlier = health._inverse_vol_weights(returns.iloc[:35], 30)
+        pd.testing.assert_frame_equal(weights.iloc[:35], earlier)
+        self.assertGreater(
+            weights.at[80, "changing"], weights.at[35, "changing"]
+        )
 
     def test_drop_zeroes_contribution_no_reweight(self):
         """M2：drop=f 只清零该腿但不重归一化其余腿权重。"""
-        # 构造：两腿独立 NAV。单腿组合收益应与"清零另一腿"一致（权重=1 恒成立时）
+        # 两个因子按各自的过去波动率分配权重。
         dates = pd.date_range("2024-01-01", periods=80, freq="B")
         a = _vol_series(0.02).assign(date=dates)
         b = _vol_series(0.03).assign(date=dates)
         # 全集 = [a, b]
         win = _win_series([a, b])
         ir_full = _combo_ir(win, ("A", "B"))
-        # drop A 后只剩 B 的贡献：因为权重在全集上算、B 的 1/σ 权重归一后为 1，
-        # 组合收益 ≡ B 收益 → IR 应与"单调 B"一致（B 单腿若恒定波动则 IR 稳定为正）
+        # 清零 A 后只剩 B 的原始加权贡献，不能把 B 的权重重新调到 1。
         ir_dropA = _combo_ir(win, ("A", "B"), drop="A")
         ir_dropB = _combo_ir(win, ("A", "B"), drop="B")
         # drop 语义：清零一腿后，组合由另一腿贡献（权重固定） → IR 均为正、且不崩溃
