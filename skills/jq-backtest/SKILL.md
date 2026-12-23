@@ -57,6 +57,8 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 
 单层走步回测先对照[调仓记录](../../docs/backtest.md#一次调仓如何对账)，再按[买入预算](../../docs/backtest.md#开盘时哪些钱能买入)核对冻结仓位、可用资金和手续费。缺少收益明细时，按[缺价规则](../../docs/backtest.md#缺报价时怎样计算收益)检查昨收、今开和今收。跨日卖出受阻时按[估值算例](../../docs/code-quality.md#单层走步跨日持仓估值)复算持仓市值和现金。核对隔夜收益用昨收权重，核对交易用今开市值，核对日内收益用成交后权重。
 
+无有效模型时，按[清仓算例](../../docs/code-quality.md#无模型窗口的清仓与拒单)检查成交量和实际卖出日。区分行情没有 `volume` 列与当日成交量缺失。后者会拒单，持仓仍按有效价格估值。核对 `rejected_sells`、`total_cost` 和恢复选股日期。需要逐笔退出记录时同时开启 `collect_exit_pnls=True` 和 `collect_exit_events=True`。
+
 运行 `python -m unittest tests.test_stock_open tests.test_stock_open_accounting tests.test_stock_open_missing tests.test_stock_valuation tests.test_walk_forward_liquidation` 离线复查。
 
 ## 分层股票走步核对

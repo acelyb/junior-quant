@@ -26,6 +26,7 @@ def _run(
     sell: float = 0.0,
     windows: tuple[bool, ...] = (True,),
     scale: float = 1.0,
+    volumes: dict[str, pd.Series] | None = None,
 ) -> tuple[dict, list[float]]:
     """Use real execution and NAV updates, scripting only inputs and signals.
 
@@ -40,6 +41,8 @@ def _run(
             [(100.0, 100.0)] * 2 + rows, columns=["open", "close"]
         )
         frame["date"] = dates
+        if volumes and symbol in volumes:
+            frame["volume"] = volumes[symbol]
         prices[symbol] = frame
     factor = Factor("test")
     trained = [(factor, 1.0, 1, 0.1, 1.0, 0.1)]
@@ -113,6 +116,53 @@ def _run(
 
 class StockValuationTest(unittest.TestCase):
     """Use prices and shares to compute the expected account value."""
+
+    def test_liquidation_requires_valid_volume_until_recovery(self) -> None:
+        """Only the sellable holding pays a fee before the next window."""
+        flat = (100.0, 100.0)
+        bars = {
+            "A": [flat, flat, (104, 108), (108, 106), (105, 111), flat],
+            "B": [flat] * 6,
+            "C": [flat] * 5 + [(100, 102)],
+        }
+        dates = pd.bdate_range("2024-01-02", periods=8)[2:]
+        # B sells for 100 less 2. A remains until the model recovers.
+        cash = 98 + 105 * 0.98
+        expected = [200, 200, 206, 204, cash, cash * 1.02]
+        for invalid, dtype in (
+            (float("nan"), "float64"),
+            (pd.NA, "Float64"),
+            (-1.0, "float64"),
+            (float("inf"), "float64"),
+            (0.0, "float64"),
+        ):
+            with self.subTest(volume=invalid, dtype=dtype):
+                volume = pd.Series(1.0, index=range(8), dtype=dtype)
+                volume.iloc[4:6] = invalid
+                result, nav = _run(
+                    bars,
+                    {1: ["A", "B"], 2: ["C"], 5: ["C"]},
+                    sell=0.02,
+                    windows=(True, False, True),
+                    volumes={"A": volume},
+                )
+                self.assertEqual(result["rejected_sells"], 2)
+                self.assertEqual(
+                    [
+                        (e["symbol"], e["sell_date"], e["sell_price"])
+                        for e in result["exit_events"]
+                    ],
+                    [("B", dates[2], 100.0), ("A", dates[4], 105.0)],
+                )
+                self.assertAlmostEqual(
+                    result["total_cost"], 2 / 204 + 2.1 / 203, delta=_TOL
+                )
+                for got, value in zip(nav, expected, strict=True):
+                    self.assertAlmostEqual(got, value / 200, delta=_TOL)
+                orders = result["attribution_log"]["rebalance_orders"]
+                self.assertEqual(
+                    [row["date"] for row in orders], [dates[1], dates[5]]
+                )
 
     def test_locked_sale_preserves_cash_across_windows(self) -> None:
         """A sale releases only the value that can actually trade."""

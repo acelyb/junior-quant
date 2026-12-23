@@ -181,7 +181,10 @@ class OpenAccountingTest(unittest.TestCase):
             _bar(float("nan")),
             _bar(float("inf")),
             _bar(volume=0.0),
+            _bar(volume=-1.0),
+            _bar(volume=float("inf")),
             _bar(volume=float("nan")),
+            pd.concat([_bar(), _bar(volume=0.0).tail(1)]),
             _bar(110.0),
         ):
             with self.subTest(frame=frame):

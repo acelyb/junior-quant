@@ -192,20 +192,25 @@ _Fill = tuple[str, str, float, float, str]
 _Report = tuple[_Book, dict[str, float], list[_Fill], float, dict[str, int]]
 
 
-def _opening_price(frame: pd.DataFrame | None, date: _Date) -> float | None:
-    """Read the first bar, retaining support for frames without volume."""
+def opening_price(frame: pd.DataFrame | None, date: _Date) -> float | None:
+    """Return a usable opening price before checking directional limits.
+
+    The first bar sets the price. If volume is available, every bar for
+    that date must report positive finite volume. A rejected quote blocks
+    trading only. Valuation still uses the available prices.
+    """
     if frame is None:
         return None
     rows = frame[frame["date"] == date]
     if rows.empty:
         return None
-    bar = rows.iloc[0]
-    volume = bar.get("volume", 1.0)
-    if pd.isna(volume) or volume <= 0:
+    for volume in rows.get("volume", ()):
+        if pd.isna(volume) or not math.isfinite(volume) or volume <= 0:
+            return None
+    price = rows["open"].iloc[0]
+    if not _finite_price(price) or price <= 0:
         return None
-    if not _finite_price(bar.open) or bar.open <= 0:
-        return None
-    return float(bar.open)
+    return float(price)
 
 
 def revalue_stock_book(
@@ -259,7 +264,7 @@ class _OpenAuction:
     def _fill_price(self, symbol: str, side: str) -> float | None:
         # Only the raw price can be shared between a sale and a new buy.
         if symbol not in self.quotes:
-            self.quotes[symbol] = _opening_price(
+            self.quotes[symbol] = opening_price(
                 self.prices.get(symbol), self.date
             )
         price = self.quotes[symbol]
