@@ -998,6 +998,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     train_days: 训练段天数（约1年）
     test_days: 测试段天数（约3个月）
     step_days: 滚动步长。三个分窗参数均须为正整数。
+        新窗接手重叠日期。空档期只结算和风控，天数计入前窗的 gap_days。
     horizon: IC 计算的未来收益持有期
     oos_start: 可选的严格样本外起点。行情仍从 backtest.start 向前预热，
                但首个测试窗口从该日期或之后开始。缺省保持历史窗口语义。
@@ -1653,23 +1654,29 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
             yield date, marked
 
     for wi, (train_dates, test_dates) in enumerate(windows):
-        if wi > 0:
-            first = session_index[test_dates[0]]
-            previous = session_index[windows[wi - 1][1][-1]]
-            if first != previous + 1:
-                # 次开订单不能跨跳窗执行；回到更早的窗口也不能沿用未来的信号日。
-                if pending_trade is not None or first <= previous:
-                    last_signal_session = None
-                pending_trade = None
-                for st in lstate.values():
-                    if st["pending_trade"] is not None or first <= previous:
-                        st["last_signal_session"] = None
-                    st["pending_trade"] = None
-            if rebalance_counter_at_refit is not None:
-                # 只改变收盘计时，不撤销连续窗口间已经排队的次开订单。
-                last_signal_session = first - rebalance_counter_at_refit
-                for st in lstate.values():
-                    st["last_signal_session"] = last_signal_session
+        # 每窗负责到下一窗开始前。末窗只跑完整测试期，不延长到行情末尾。
+        first = session_index[test_dates[0]]
+        signal_end = test_dates[-1]
+        sessions = test_dates
+        if wi + 1 < len(windows):
+            next_start = session_index[windows[wi + 1][1][0]]
+            sessions = dates[first:next_start]
+        period = {
+            "window_start": str(sessions[0].date()),
+            "window_end": str(sessions[-1].date()),
+            "n_days": len(sessions),
+        }
+        if len(sessions) > len(test_dates):
+            period["gap_days"] = len(sessions) - len(test_dates)
+            if attribution:
+                attribution_log.setdefault("pre_gap_closes", []).append(
+                    signal_end
+                )
+        if wi > 0 and rebalance_counter_at_refit is not None:
+            # 只改变收盘计时，不撤销连续窗口间已经排队的次开订单。
+            last_signal_session = first - rebalance_counter_at_refit
+            for st in lstate.values():
+                st["last_signal_session"] = last_signal_session
         # --- 训练：在训练段算各因子方向（linear）/ 训练 ML 模型（ml）---
         train_end = train_dates[-1]
         # 逐窗基准起点快照（防重复原则1：逐窗落盘）。训练段不推进 bench_nav，
@@ -1731,7 +1738,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                     state["pending_trade"] = None
                     state["last_signal_session"] = None
                     accounts[name].liquidating = True
-                for date in test_dates:
+                for date in sessions:
                     settle_layers(date, wi)
                 closing_all = any(a.liquidating for a in accounts.values())
             else:
@@ -1739,12 +1746,10 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                     liquidation_weights[symbol] = position["weight"]
                     liquidation_entries[symbol] = [position["entry_price"]]
                 holdings.clear()
-                for date in test_dates:
+                for date in sessions:
                     liquidate_day(date, wi)
             window_reports.append({"window": wi, "train_end": train_end,
-                                   "window_start": str(test_dates[0].date()),
-                                   "window_end": str(test_dates[-1].date()),
-                                   "n_days": len(test_dates),
+                                   **period,
                                    "window_return": nav / w_nav_start - 1,
                                    "bench_window_return": bench_nav / w_bench_start - 1,
                                    "status": "all_factors_insignificant"})
@@ -1807,12 +1812,19 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                     state["pending_trade"] = None
                     state["last_signal_session"] = None
                     accounts[name].liquidating = True
-            for date in test_dates:
+            for date in sessions:
+                if date > signal_end:
+                    for state in lstate.values():
+                        if state["pending_trade"] is not None:
+                            state["pending_trade"] = None
+                            state["last_signal_session"] = None
                 settle_layers(date, wi)
                 if closing_all:
                     closing_all = any(a.liquidating for a in accounts.values())
                     if closing_all:
                         continue
+                if date > signal_end:
+                    continue
                 # (d) 收盘逐层产生信号（各层独立 rebalance_days/走各自 top_n+buffer）
                 _need_current = True
                 for ln, st in lstate.items():
@@ -1887,15 +1899,18 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                                      "previous": list(book),
                                      "selected": list(new_syms)})
             window_reports.append({"window": wi, "train_end": train_end,
-                                   "window_start": str(test_dates[0].date()),
-                                   "window_end": str(test_dates[-1].date()),
-                                   "n_days": len(test_dates),
+                                   **period,
                                    "window_return": nav / w_nav_start - 1,
                                    "bench_window_return": bench_nav / w_bench_start - 1,
                                    "status": "ok", "layered": True})
             continue
         w_nav_start = nav
-        for date, marked in active_dates(test_dates, wi):
+        for date, marked in active_dates(sessions, wi):
+            # 空档只撤销普通选股目标。受限待卖和风险退出仍由开盘执行器处理。
+            if date > signal_end and pending_trade is not None:
+                pending_trade = None
+                pending_signal_date = None
+                last_signal_session = None
             # Overnight exposure belongs to the previous close. Orders and
             # fees use the resulting opening NAV, before any shares change.
             overnight, night_legs = execution_returns(
@@ -1969,6 +1984,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 holdings = revalue_stock_book(holdings, intraday, day_legs)
                 port_ret = (1.0 + overnight) * (1.0 + intraday) - 1.0
                 mark_day(date, wi, port_ret, day_cost, night_legs + day_legs)
+            if date > signal_end:
+                continue
             # (d) 收盘产生信号（按交易日计时，默认空仓立即重算）
             if (retry_when_empty and not holdings) or rebalance_due(session_index[date], last_signal_session, rebalance_days):
                 current = {s: df[df["date"] <= date] for s, df in valid.items()
@@ -2093,9 +2110,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                 pending_trade = None  # 非调仓日不换仓，保持现持仓
 
         window_reports.append({"window": wi, "train_end": train_end,
-                               "window_start": str(test_dates[0].date()),
-                               "window_end": str(test_dates[-1].date()),
-                               "n_days": len(test_dates),
+                               **period,
                                "window_return": nav / w_nav_start - 1,
                                "bench_window_return": bench_nav / w_bench_start - 1,
                                "status": "ok"})

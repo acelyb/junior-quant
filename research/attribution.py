@@ -42,7 +42,11 @@ def _build_periods(attrib: dict) -> list[dict]:
     返回 [{rebal_date, window, factor_scores: {factor: {sym: score}}, holdings: [sym],
            daily: [(date, {sym: ret})], period_ret: {sym: cumret}}, ...]
     """
-    sel = pd.DataFrame(attrib["selection_scores"])
+    # 空档前收盘的普通目标会撤销，保留原始评分供审计，延续此前的持仓周期。
+    expired = set(attrib.get("pre_gap_closes", ()))
+    sel = pd.DataFrame(
+        row for row in attrib["selection_scores"] if row["date"] not in expired
+    )
     ret = pd.DataFrame(attrib["daily_returns"])
     if sel.empty or ret.empty:
         return []

@@ -669,7 +669,7 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
         测试期，步长默认等于测试期，所有天数须为正整数。各测试段独立跑后拼接成
         **全样本外 NAV**（每段从纯 test 起点、状态全新——含策略实例逐段重建，
         0c 段首状态重置；train 段只作信号的历史预热，无参数拟合）。
-        显式分窗时 per_window 包含每个完整测试窗。未分窗时返回空列表。
+        per_window 按实际收益日汇总每窗，重叠收益归新窗。未分窗时返回空列表。
     必需缓存缺失时抛出 StrictCacheMiss。策略或归因报错时停止回测。
     read_only: cache-only（X0/carry/rules 命中即读、不拉网不写）。绝对基准与
         复核用——carry 缓存过期走的是 2018 起逐日全量重拉（数小时网络），
@@ -833,7 +833,11 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
         if not windows:
             raise RuntimeError(
                 f"分窗切片为空：train={train_days} test={test_days} 超过数据长度 {len(dates)}")
-        for _train_dates, test_dates in windows:
+        step = lengths[2]
+        for index, (_, test_dates) in enumerate(windows):
+            # 首日只作基点。旧窗可结算到新窗基点，之后的收益由新窗计算。
+            if index + 1 < len(windows) and step + 1 < len(test_dates):
+                test_dates = test_dates[: step + 1]
             # 0c 段首状态重置：逐段重建策略实例。有状态策略（TimeStopWrapper 等：
             # 入场天数/方向记忆）不跨段泄漏；无状态策略重建后输出逐字一致——零回归
             # （此前的实例共享与 docstring"每段状态全新"的承诺不符，属文档级 bug）。
