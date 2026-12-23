@@ -548,14 +548,11 @@ def _run_date_loop(
                     factor_w_abs = {k: budget * (inv[k] / s) for k in data}
                 else:
                     factor_w_abs = {k: budget / n_vars for k in data}
-            prev_weights_for_cost = dict(prev_exec_w)
             w_s, margin_total = risk.apply(
                 weights, margin_ratios, nav_t=nav,
                 gross_nav_t=(gross_nav if gross_mode else None))
-            for k in list(prev_weights_for_cost.keys()):
-                if k not in w_s:
-                    prev_weights_for_cost[k] = 0.0
-            cost = futures_trade_cost(prev_weights_for_cost, w_s, commission, slippage)
+            # A missing target closes the entire previous position.
+            cost = futures_trade_cost(prev_exec_w, w_s, commission, slippage)
             allk = set(prev_exec_w) | set(w_s)
             turnover = sum(abs(w_s.get(k, 0.0) - prev_exec_w.get(k, 0.0)) for k in allk) / 2.0
         else:

@@ -75,29 +75,32 @@ def pos_size(weights: dict[str, float], nav: float, prices: dict[str, float],
     return out
 
 
-def futures_trade_cost(prev_w: dict[str, float], target_w: dict[str, float],
-                       commission: float, slippage: float) -> float:
-    """期货单边交易成本（相对组合权重，返回费率）。
+def futures_trade_cost(
+    prev_w: dict[str, float],
+    target_w: dict[str, float],
+    commission: float,
+    slippage: float,
+) -> float:
+    """按单边名义成交额计算本次调仓的组合费用率。
 
-    对齐主流「买入+卖出+换手」三口径（期货无印花税）：
-      - buy  = Σ 新进场（prev 为 0 → target 非 0）
-      - sell = Σ 清仓（prev 非 0 → target 为 0）
-      - rebal = Σ|Δw| 用于调仓的权重变动部分（|+0.5→−0.5| 计 1.0，天然处理多空换向）
-    cost = (buy + sell + rebal) × rate / 2，rate = commission + slippage。
+    Args:
+        prev_w: 上次执行的带符号权重，缺少的品种视为空仓。
+        target_w: 本次风控后的带符号权重，缺少的旧品种全部平仓。
+        commission: 单边佣金率，以小数表示。
+        slippage: 单边滑点率，以小数表示。
 
-    调用方：回测把 prev_w 设为『上期已执行权重』、target_w 设为『本期风控后目标权重』，
-    只在调仓日计成本。返回费率，作用于 nav: nav *= (1+port_ret) * (1 - cost)。
+    Returns:
+        逐品种权重变化的绝对值之和乘以单边总费率。多空换向同时
+        计入平仓和反向开仓。总费率非正时返回零。
     """
     rate = float(commission) + float(slippage)
     if rate <= 0:
         return 0.0
-    keys = set(prev_w) | set(target_w)
-    buy = sum(max(float(target_w.get(k, 0.0)) - float(prev_w.get(k, 0.0)), 0.0)
-              for k in keys if prev_w.get(k, 0.0) == 0 and target_w.get(k, 0.0) != 0)
-    sell = sum(abs(float(prev_w.get(k, 0.0)))
-               for k in keys if prev_w.get(k, 0.0) != 0 and target_w.get(k, 0.0) == 0)
-    rebal = sum(abs(float(target_w.get(k, 0.0)) - float(prev_w.get(k, 0.0))) for k in keys)
-    return (buy + sell + rebal) * rate / 2.0
+    traded = sum(
+        abs(float(target_w.get(k, 0.0)) - float(prev_w.get(k, 0.0)))
+        for k in set(prev_w) | set(target_w)
+    )
+    return traded * rate
 
 
 def margin_used(weights: dict[str, float], margin_ratios: dict[str, float]) -> float:
@@ -152,13 +155,12 @@ def _smoke():
     assert apply_margin_budget({"RB": 0.5}, {"RB": 0.11}, None) == {"RB": 0.5}, "无cap不缩"
     print("保证金预算约束: PASS")
 
-    # 5) futures_trade_cost：多空换向 |+0.5→−0.5| 计 1.0 → rebal=1.0
+    # 5) 平掉半仓多头再开半仓空头，两笔合计成交一倍净值。
     prev = {"RB": 0.5}
     tgt = {"RB": -0.5}
     cost = futures_trade_cost(prev, tgt, commission=0.0001, slippage=0.0002)
-    # rate=0.0003; buy=0(prev非0), sell=0(target非0), rebal=1.0 → 1.0*0.0003/2=0.00015
-    assert abs(cost - 0.00015) < 1e-12, f"换向成本应=0.00015, got {cost}"
-    # 建仓：prev空→target 0.5：buy=0.5,sell=0,rebal=0.5 → (0.5+0.5)*0.0003/2=0.00015
+    assert abs(cost - 0.0003) < 1e-12, f"换向成本应为 0.0003，实际为 {cost}"
+    # 单独开半仓只收一笔。
     cost2 = futures_trade_cost({}, {"RB": 0.5}, 0.0001, 0.0002)
     assert abs(cost2 - 0.00015) < 1e-12, f"建仓成本应=0.00015, got {cost2}"
     # 零成本配置 → 0
