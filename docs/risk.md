@@ -63,4 +63,4 @@ flowchart TD
 | 有这一行但为零手 | 权重非零，预算不足一手 |
 | 实际占用低于预算 | 单品种限制、总保证金缩放和向下取整都可能留下余额 |
 
-回测使用连续权重，`futures_trade_cost` 按前后权重及费率估算成本，整手清单要单独核对。验证见[风控测试](../tests/futures/test_risk.py)、[手数测试](../tests/futures/test_sizing.py)和[波动目标测试](../tests/test_futures_vol_target.py)。
+回测使用连续权重。`futures_trade_cost` 按上次执行权重和本次风控后权重计算[单边交易费](backtest.md#期货交易费怎么算)，换向时平仓和开仓都收费。整手清单要单独核对。验证见[风控测试](../tests/futures/test_risk.py)、[手数测试](../tests/futures/test_sizing.py)和[波动目标测试](../tests/test_futures_vol_target.py)。

@@ -96,14 +96,13 @@ class MarginBudgetTest(unittest.TestCase):
 
 
 class TradeCostTest(unittest.TestCase):
-    def test_flip_average(self):
-        # 多空换向 |+0.5→−0.5| 计 rebal=1.0, buy=0(prev非0), sell=0(target非0)
-        # cost = 1.0*0.0003/2 = 0.00015
+    def test_flip_charges_both_sides(self) -> None:
+        """Closing half and opening half trades one unit of equity."""
         cost = futures_trade_cost({"RB": 0.5}, {"RB": -0.5}, 0.0001, 0.0002)
-        self.assertAlmostEqual(cost, 0.00015, places=12)
+        self.assertAlmostEqual(cost, 0.0003, places=12)
 
-    def test_open_position(self):
-        # 建仓：prev 空→target 0.5：buy=0.5, sell=0, rebal=0.5 → (1.0)*0.0003/2
+    def test_open_position(self) -> None:
+        """Opening half trades half a unit of equity."""
         cost = futures_trade_cost({}, {"RB": 0.5}, 0.0001, 0.0002)
         self.assertAlmostEqual(cost, 0.00015, places=12)
 
