@@ -1597,6 +1597,24 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                         "pnl": pnl,
                     })
         if attribution:
+            # 同股可能分属多层。调仓即使没有成交也要更新评分归属。
+            # 其他开盘只在有成交时记录，以便识别止损、待卖和清仓。
+            changed = {fill["layer"] for fill in day.fills}
+            for name, basket in baskets.items():
+                if basket is None and name not in changed:
+                    continue
+                signal = None
+                if basket is not None:
+                    signal = dates[session_index[date] - 1]
+                attribution_log.setdefault("layer_executions", []).append(
+                    {
+                        "date": date,
+                        "layer": name,
+                        "signal_date": signal,
+                        "targets": list(basket or ()),
+                        "holdings": list(accounts[name].holdings),
+                    }
+                )
             attribution_log.setdefault("layer_fills", []).extend(
                 {"date": date, "window": window, **fill}
                 for fill in day.fills
@@ -1893,11 +1911,19 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
                                 cs = cs_map.get(factor.name, pd.Series(dtype=float))
                                 if cs.empty:
                                     continue
+                                selected = cs.reindex(new_syms).to_dict()
                                 attribution_log["selection_scores"].append(
-                                    {"date": date, "window": wi, "factor": factor.name,
-                                     "weight": w, "selected_scores": cs.reindex(new_syms).to_dict(),
-                                     "previous": list(book),
-                                     "selected": list(new_syms)})
+                                    {
+                                        "date": date,
+                                        "window": wi,
+                                        "layer": ln,
+                                        "factor": factor.name,
+                                        "weight": w,
+                                        "selected_scores": selected,
+                                        "previous": list(book),
+                                        "selected": list(new_syms),
+                                    }
+                                )
             window_reports.append({"window": wi, "train_end": train_end,
                                    **period,
                                    "window_return": nav / w_nav_start - 1,

@@ -86,7 +86,7 @@ def _run(
         layer = directed[0][0].layer
         names = orders[layer].get(day, [])
         values = pd.Series(1.0, index=names)
-        return (values, {}) if trace else values
+        return (values, {layer: values}) if trace else values
 
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         for name, value in {

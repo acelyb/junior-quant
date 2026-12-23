@@ -69,6 +69,12 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 
 运行 `python -m unittest tests.test_stock_open tests.test_stock_open_accounting tests.test_stock_open_missing tests.test_stock_valuation tests.test_walk_forward_liquidation` 离线复查。
 
+## 股票收益归因
+
+按[评分归属规则](../../docs/backtest.md#哪次评分获得持有期收益)检查开盘前后的收益。隔夜收益先计入原持仓，再按实际执行的目标更新评分。连续入选即使没有成交也应切换评分。分层按层名核对 `layer_executions`，避免用合并持仓推断某一层的退出时间。旧记录缺少执行依据时用相同输入复跑，保留原报告。
+
+离线验证使用 `python -m unittest tests.test_stock_attribution tests.test_window_continuity tests.test_layered_valuation`。
+
 ## 分层股票走步核对
 
 先确认 `multifactor.layers.enabled`。关闭时沿用单层检查。开启时按[分层周期与资金](../../docs/backtest.md#为什么要分快慢层)检查各层有效因子、调仓日和待卖。分层与 `ml`、`ridge` 互斥。初始资金均分，逐日按市值结转，未到期的层不因其他层调仓而恢复等权。
