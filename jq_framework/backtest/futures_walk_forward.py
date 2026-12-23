@@ -12,7 +12,7 @@
 窗口切分与绩效统计（只 import 不改）。
 
 流程（逐日 t）：
-  1. 每品种 i：用截至 t 的 bars 调 on_bar → 方向 dir_i ∈ {+1,-1,0}
+  1. 每品种 i：用 t 之前的 bars 调 on_bar → 方向 dir_i ∈ {+1,-1,0}
   2. 组合原始权重：
      等权           w_i = 1/N
      波动率平价     w_i ∝ 1/σ_i（σ_i 用过去 window 日日收益 std, 归一化到总权重=杠杆预算）
@@ -20,7 +20,7 @@
      （vol-target → 杠杆 → 单品种保证金 → 保证金预算）
   4. 组合日收益 = Σ w_i* · r_i(t)（r_i = settle(t)/settle(t-1)-1）
   5. 累计 NAV：调仓日按上期已执行权重计单边成本（佣金+滑点，无印花税）
-  6. 逐品种归因 + 可选逐因子归因（TSMOM-only / Carry-only，--attribution）
+  6. 逐品种归因与可选的因子虚拟净值共用结算收益。每个因子同日加总，跨日复利。
 
 保证金口径 = 约束 + 不计息：组合保证金占用 ≤ capital_utilization（超限风控内整体缩仓），
 闲置现金不计息（不影响 nav 增益）。
@@ -54,6 +54,7 @@ from jq_framework.data.fetchers.fetcher_futures import (
 )
 from jq_framework.portfolio.futures_sizing import futures_trade_cost
 from jq_framework.risk.futures_risk import FuturesRiskManager
+from jq_framework.strategies.base import StrategyBase
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -391,25 +392,37 @@ def _vol_parity_capped_weights(raw_dirs: dict[str, float], vols: dict[str, float
     return weights
 
 
-def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
-                   vol: dict[str, pd.Series], dates: list, strat, class_name: str,
-                   need_carry: bool, carry_map: dict[str, pd.DataFrame],
-                   margin_ratios: dict[str, float], risk_cfg: dict,
-                   commission: float, slippage: float, weight_method: str,
-                   rebalance_days: int, attribution: bool,
-                   n_vars: int, roll_masks: dict[str, pd.Series] | None = None) -> dict:
+def _run_date_loop(
+    data: dict[str, pd.DataFrame],
+    roi: dict[str, pd.Series],
+    vol: dict[str, pd.Series],
+    dates: list,
+    strat: StrategyBase,
+    class_name: str,
+    need_carry: bool,
+    carry_map: dict[str, pd.DataFrame],
+    margin_ratios: dict[str, float],
+    risk_cfg: dict,
+    commission: float,
+    slippage: float,
+    weight_method: str,
+    rebalance_days: int,
+    attribution: bool,
+    n_vars: int,
+    roll_masks: dict[str, pd.Series | None] | None = None,
+) -> dict:
     """对 dates 切片跑一遍「信号→组合→风控→累积 NAV」主循环（状态全新）。
 
     这是 run_futures_portfolio 逐日循环体的**可复用窗口化版本**：dates 是
     任意连续日期子序列（默认=全轴），每次调用从 nav=1.0、空持仓、全新风控
-    开始跑。时序信号 on_bar 用"截至当日"的全历史 bars（train 段数据自动
-    包含在 window 内），故从 test 段首日起即天然样本外、无预热问题。
+    开始跑。首日只作价格基点。时序信号 on_bar 使用结算日之前的历史行情，
+    其中包含训练段。
 
     样本外分窗：对每个 test 段独立调本函数（状态互不污染），再在调用方把
     各段 NAV 首尾拼接成「全样本外 NAV」——每段是纯 test，跨窗口不混调仓
     状态（prev_exec_w/风控 vol 缓存都逐段重置）。
 
-    返回聚合结构（与 run_futures_portfolio 原循环产出逐字一致，供 _stats）：
+    返回当窗的结算和归因记录，供分窗拼接和绩效统计使用。
       nav_series / bench_series / port_ret_series / turnover_series /
       cost_series / margin_series / attribution(逐品种累计贡献) /
       weights_log / factor_attr_log(--attribution) / nav_final
@@ -532,13 +545,20 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
         days_since_rebal += 1
         port_ret = 0.0
         gross_ret = 0.0
+        bench_ret = 0.0
+        factor_returns = dict.fromkeys(factor_legs, 0.0) if attribution else {}
         for var in data:
+            # 只调整当天结算收益，保留信号与波动率计算使用的原始序列。
             r = roi[var].get(dt)
-            if r is None or not np.isfinite(r) or np.isnan(r):
+            roll_mask = roll_masks.get(var) if roll_masks else None
+            if r is None or not np.isfinite(r):
                 r = 0.0
-            # 换月日伪 PnL 剔除（仅 built 路径，X0 恒空 → 零影响）：只剔除归因/组合收益，不动信号
-            if roll_masks and roll_masks.get(var, None) is not None and roll_masks[var].get(dt, False):
+            elif roll_mask is not None and roll_mask.get(dt, False):
                 r = 0.0
+            bench_ret += (budget / n_vars) * r
+            if var in factor_scores:
+                for name, direction in factor_scores[var].items():
+                    factor_returns[name] += direction * factor_w_abs[var] * r
             wv = w_s.get(var, 0.0)
             port_ret += wv * r
             if gross_mode:
@@ -557,23 +577,10 @@ def _run_date_loop(data: dict[str, pd.DataFrame], roi: dict[str, pd.Series],
         if gross_mode:
             prev_gross_w = dict(weights)
         if attribution:
-            for var, sc in factor_scores.items():
-                r = roi[var].get(dt)
-                if r is None or not np.isfinite(r) or np.isnan(r):
-                    r = 0.0
-                wabs = factor_w_abs.get(var, 0.0)
-                for k in factor_legs:
-                    factor_attr[k] *= (1 + sc.get(k, 0.0) * wabs * r)
-            factor_attr_log.append({"date": dt, "nav": nav,
-                                    **{k: factor_attr[k] for k in factor_legs}})
-        bench_ret = 0.0
-        for var in data:
-            r = roi[var].get(dt)
-            if r is None or not np.isfinite(r) or np.isnan(r):
-                r = 0.0
-            if roll_masks and roll_masks.get(var, None) is not None and roll_masks[var].get(dt, False):
-                r = 0.0  # 基准与组合同口径剔除换月伪收益
-            bench_ret += (budget / n_vars) * r
+            # 各品种共享同一笔期初资金，每个因子每天只更新一次净值。
+            for name, daily_return in factor_returns.items():
+                factor_attr[name] *= 1 + daily_return
+            factor_attr_log.append({"date": dt, "nav": nav, **factor_attr})
         bench_nav *= (1 + bench_ret)
         bench_series.append({"date": dt, "nav": bench_nav})
 
@@ -664,7 +671,9 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
     rebalance_days: 组合再平衡频率（1=每日）。到调仓日才重算目标权重并计成本，
                     非调仓日沿用上期已执行权重、不计成本。None → 用 config futures.rebalance_days。
     attribution: 开启后按 factor_legs 记录各因子虚拟净值。
-        factor_stats 按因子名返回全样本统计。缺失的三个预设项保留空字典。
+        每日按因子方向和预算权重汇总各品种的结算收益，换月标记命中时
+        该品种贡献为零。虚拟净值不扣组合交易费。factor_stats 按因子名
+        返回全样本统计，缺失的三个预设项保留空字典。
     train_days/test_days/step_days: 均省略时跑全样本。分窗时须同时提供训练期和
         测试期，步长默认等于测试期，所有天数须为正整数。各测试段独立跑后拼接成
         **全样本外 NAV**（每段从纯 test 起点、状态全新——含策略实例逐段重建，
@@ -693,7 +702,7 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
 
     # 主连日线（8 列，含 settle）。contract: "X0"=新浪现成主连 / "built"=自建换月拼接
     data: dict[str, pd.DataFrame] = {}
-    roll_masks: dict[str, pd.Series] = {}
+    roll_masks: dict[str, pd.Series | None] = {}
     # 第二步口径 fail-loud：逐品种实际口径（built / X0-fallback / X0）。
     # build_contract_series 无合约可拼时静默回退 X0（fetcher 现已告警）——引擎侧
     # 再按归一化后帧有无 adj_close 判定并汇总，fallback 品种=信号/收益退回含换月
