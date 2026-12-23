@@ -53,6 +53,7 @@ from jq_framework.backtest.performance import closing_nav_stats, print_performan
 from jq_framework.backtest.execution import (
     execute_stock_open,
     execution_returns,
+    opening_price,
     revalue_stock_book,
     vol_relative_weights,
 )
@@ -1526,15 +1527,6 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
     # 归因原料（attribution=True 时填充）：每日各持仓股收益 + 每个调仓日各因子截面打分
     attribution_log = {"daily_returns": [], "selection_scores": [], "ml_exposure": []}
 
-    def get_open(sym, date, *, require_trade=False):
-        df = valid.get(sym)
-        if df is None:
-            return None
-        row = df[df["date"] == date]
-        if row.empty or (require_trade and "volume" in row and row["volume"].eq(0).any()):
-            return None
-        return row["open"].iloc[0]
-
     # Keep exit orders separate so that an unfilled sale survives a model change.
     liquidation_weights = {}
     liquidation_entries = {}
@@ -1615,9 +1607,8 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         # Values are expressed in units of yesterday's closing NAV.
         sold_value = 0.0
         for symbol in list(open_values):
-            op = get_open(symbol, date, require_trade=True)
-            if (op is None or pd.isna(op) or not np.isfinite(op) or op <= 0
-                    or not is_tradeable(symbol, date, valid, "sell")):
+            op = opening_price(valid.get(symbol), date)
+            if op is None or not is_tradeable(symbol, date, valid, "sell"):
                 rejected_sells += 1
                 continue
             sold_value += open_values.pop(symbol)
