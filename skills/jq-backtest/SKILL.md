@@ -87,4 +87,4 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 
 按[期货回测何时停止](../../docs/backtest.md#期货回测何时停止)判断缺失项。保留严格缓存设置，核对异常中的文件名。策略或归因报错时先复现首个异常。核对缺失交易规则时使用的默认保证金比例。按[因子净值计算规则](../../docs/backtest.md#期货因子净值怎么算)核对换月日和相邻日期。先把各品种当天的贡献相加，再按日期复利。用 `python -m unittest tests.futures.test_factor_settlement tests.futures.test_rollover_pnl` 复查。
 
-多窗口对照应分别验证[汇总净值和段内原值](../../docs/backtest.md#分窗归因怎样拼接)。对照同一回测的健康卡和 `factor_stats`，逐因子核对累计收益与夏普。指定新的 `--out` 路径保留旧报告。用 `python -m unittest tests.futures.test_futures_failures tests.futures.test_roll_yield_failures tests.futures.test_factor_health` 离线验证。
+多窗口对照应分别验证[汇总净值和段内原值](../../docs/backtest.md#分窗归因怎样拼接)。对照同一回测的健康卡和 `factor_stats`，逐因子核对累计收益与夏普。按[健康卡权重规则](../../docs/backtest.md#健康卡怎样确定当天的因子权重)从每窗期初本金 1 还原首笔收益。检查当天权重只用此前的结算日，移除因子时其余权重和统计日期不变。保留历史报告，指定新的 `--out` 路径。用 `python -m unittest tests.futures.test_health_timing tests.futures.test_futures_failures tests.futures.test_roll_yield_failures tests.futures.test_factor_health` 离线验证。

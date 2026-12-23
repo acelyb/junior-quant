@@ -1,7 +1,8 @@
 """分窗报告期货因子的样本外表现、贡献和尾部风险。
 
-全样本收益和夏普取自回测引擎，正贡献窗口占比按段内净值计算。移除单个因子时
-保持其余因子权重不变。残差和尾部相关性仅供诊断，不参与决策。
+全样本收益和夏普取自回测引擎。每窗从单位本金还原首笔收益，
+用此前的日收益估计当日组合权重。移除单个因子时保持其余权重不变。
+残差和尾部相关性仅供诊断，不参与决策。
 
 使用 --out 指定新 CSV 路径，已有报告会拒绝覆盖。
 未配置策略和因子时请先检查输入配置。
@@ -9,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from datetime import datetime
 import os
 from pathlib import Path
@@ -46,13 +48,31 @@ _TSMOM_ENS_CARRIER = "tsmom_ens_cta"
 _TSMOM_ENS_FACTORS = ("tsmom_20", "tsmom_60", "tsmom_250", "tsmom_ens")
 
 
+# Match closing NAV statistics when ratios would magnify roundoff.
+_ZERO_VOL = np.finfo(float).eps
+
+
+def _annualized_ratio(returns: np.ndarray) -> float:
+    """Scale mean daily return by population volatility without a cash rate."""
+    volatility = float(returns.std())
+    if volatility <= _ZERO_VOL or not np.isfinite(volatility):
+        return 0.0
+    return float(returns.mean() / volatility * np.sqrt(252))
+
+
+def _window_returns(window: pd.DataFrame) -> pd.Series:
+    """Recover all settlement returns before matching dates across factors."""
+    nav = window.set_index("date")["nav"]
+    return nav / nav.shift(1, fill_value=1.0) - 1.0
+
+
 def _window_score(window: pd.DataFrame) -> float:
-    """按原有窗内相邻收盘收益计算正贡献分数，不用于全样本夏普。"""
-    returns = window["nav"].pct_change().dropna()
+    """从本窗首笔收益开始计算正贡献分数，不用于全样本夏普。"""
+    returns = _window_returns(window)
     if len(returns) < 2:
         return 0.0
     volatility = returns.std()
-    if volatility <= 0:
+    if volatility <= _ZERO_VOL:
         return 0.0
     return float(returns.mean() / volatility * np.sqrt(252))
 
@@ -69,23 +89,24 @@ def _ref_factor(series_map: dict) -> str | None:
     return None
 
 
-def _aligned_window_returns(fac_series: list, ref_series: list) -> list[pd.DataFrame]:
-    """逐窗把因子与锚的 (date, nav) 对齐（内连接日期）→ (fac_ret, ref_ret) 日收益 DataFrame 列表。
-
-    跨载体取序列（候选来自其载体跑、锚来自 triple_factor 容器跑）时日期轴可能有
-    微小漂移，内连接只留共同日；窗内 <3 个有效收益对则弃（回归/占比都不可算）。
-    """
+def _aligned_window_returns(
+    fac_series: list, ref_series: list
+) -> list[pd.DataFrame]:
+    """Pair settlement returns by date within each independent window."""
     out = []
-    for fs, rs in zip(fac_series, ref_series):
-        if fs is None or rs is None:
+    for factor, reference in zip(fac_series, ref_series):
+        if factor is None or reference is None:
             continue
-        m = fs.merge(rs, on="date", suffixes=("_f", "_r"))
-        if len(m) < 3:
-            continue
-        r = pd.DataFrame({"fac": m["nav_f"].pct_change(),
-                          "ref": m["nav_r"].pct_change()}).dropna()
-        if len(r) >= 3:
-            out.append(r)
+        pairs = pd.concat(
+            {
+                "fac": _window_returns(factor),
+                "ref": _window_returns(reference),
+            },
+            axis=1,
+            join="inner",
+        ).dropna()
+        if len(pairs) >= 3:
+            out.append(pairs)
     return out
 
 
@@ -111,7 +132,7 @@ def residual_check(series_map: dict, fac: str, ref: str) -> dict | None:
     betas: list[float] = []
     for r in wins:
         x, y = r["ref"].to_numpy(dtype=float), r["fac"].to_numpy(dtype=float)
-        if len(x) < 10 or x.std() == 0:
+        if len(x) < 10 or x.std() <= _ZERO_VOL:
             continue
         X = np.column_stack([x, np.ones(len(x))])
         coef, *_ = np.linalg.lstsq(X, y, rcond=None)
@@ -120,8 +141,7 @@ def residual_check(series_map: dict, fac: str, ref: str) -> dict | None:
     if len(resid) < 60:  # 不足约一个测试窗的残差样本 → 不可判
         return None
     arr = np.asarray(resid)
-    std = float(arr.std())
-    sharpe = float(arr.mean() / std * np.sqrt(252)) if std > 0 else 0.0
+    sharpe = _annualized_ratio(arr)
     nav = float(np.prod(1.0 + arr))
     ann = nav ** (252.0 / len(arr)) - 1.0
     return {"resid_ann": ann, "resid_sharpe": sharpe,
@@ -169,71 +189,52 @@ def _factor_series_by_window(wins: list[dict], fac: str) -> list:
     return series
 
 
-def _combo_ir(window_series: list, factors: tuple, drop: str | None = None,
-              rvol_window: int = 60) -> float:
-    """逆波动缩放全集因子组合的样本外 IR（M8 因果滚动 std + M2 L1O 固定权重）。
+def _inverse_vol_weights(
+    returns: pd.DataFrame, rvol_window: int
+) -> pd.DataFrame:
+    """Use only prior settlements in this window to weight each date."""
+    minimum = max(3, rvol_window // 4)
+    history = returns.shift(1).rolling(rvol_window, min_periods=minimum)
+    volatility = history.std()
+    # Annualization cancels when all columns are normalized together.
+    inverse = 1.0 / volatility.where(volatility > _ZERO_VOL)
+    return inverse.div(inverse.sum(axis=1), axis=0).fillna(0.0)
 
-    每窗口把 factors 中各因子 nav 对齐到共同日期 → 日收益；M8：每腿权重
-    w_f(t) = 1/σ_f(t) 用**因果滚动已实现波动**（rolling std×√252，窗口 rvol_window）
-    逐日估计、行内归一为等风险贡献 → 组成全组合日收益，跨窗拼接后算年化 IR。
-    滚动 std 只用到 t 之前的数据，point-in-time 无缝（不用样本内 std 污染末日权重）。
 
-    M2 / L1O：传 drop=<因子名> 时，保持全集（factors 全集中 available 的腿）权重
-    不变、只把该腿收益贡献清零（Σ_{g≠drop} w_g r_g，**不重新归一化、不重算其余腿
-    权重**）——ΔIR 反映干净的边际贡献而非重配权噪声腿。
+def _combo_ir(
+    window_series: list,
+    factors: Sequence[str],
+    drop: str | None = None,
+    rvol_window: int = 60,
+) -> float:
+    """计算按历史波动率倒数加权的组合年化信息比率。
 
-    逆波动缩放是关键：各因子单跑波动差异很大（如 reversal 波动数倍于 tsmom），
-    名义等权会被高波动腿主导 → 全组合 IR 失真。1/σ 缩放让每腿等风险贡献，
-    全组合 IR 才是可信的分散化水平。
+    各窗独立预热，先还原各因子收益，再按共同结算日对齐。
+    drop 只清零指定因子的贡献，保持其他权重和参与统计的日期不变。
     """
     rets = []
     if not window_series or not factors:
         return 0.0
-    n = len(window_series[0])
-    for wi in range(n):
-        # 本窗口内 avail_idx = 有数据的全集因子下标（即便 drop 某腿，权重仍按全集算）
-        avail_idx = [i for i in range(len(factors))
-                     if window_series[i][wi] is not None]
-        if not avail_idx:
+    for windows in zip(*window_series, strict=True):
+        columns = {
+            name: _window_returns(window)
+            for name, window in zip(factors, windows, strict=True)
+            if window is not None
+        }
+        if not columns:
             continue
-        included = [window_series[i][wi] for i in avail_idx]
-        common = included[0]["date"]
-        for df in included[1:]:
-            common = common[common.isin(df["date"])]
-        if len(common) < 3:
+        returns = pd.concat(columns, axis=1, join="inner").dropna()
+        if len(returns) <= max(3, rvol_window // 4):
             continue
-        cols = {}
-        for i in avail_idx:
-            sub = window_series[i][wi]
-            sub = sub[sub["date"].isin(common)].set_index("date")["nav"]
-            cols[factors[i]] = sub.pct_change()
-        r = pd.DataFrame(cols).dropna()
-        if len(r) < 3:
-            continue
-        # M8：因果滚动已实现波动 → 逐日 1/σ 权重（rolling 只用过去，point-in-time）
-        vol = r.rolling(rvol_window, min_periods=max(3, rvol_window // 4)).std() * np.sqrt(252)
-        w = (1.0 / vol.replace(0, np.nan)).fillna(0.0)
-        srow = w.sum(axis=1)
-        r = r[srow > 0]
-        w = w.div(srow.replace(0, np.nan), axis=0).fillna(0.0)
-        w = w[srow > 0]
-        if r.empty:
-            continue
-        # M2：drop 腿清零（权重按全集、不重归一；删的是收益贡献）
-        if drop is not None and drop in w.columns:
-            w = w.drop(columns=drop)
-            r = r.drop(columns=drop)
-        if r.shape[1] == 0:
-            continue
-        combo = r.mul(w, axis=1).sum(axis=1)
-        rets.extend(combo.values)
+        weights = _inverse_vol_weights(returns, rvol_window)
+        active = weights.sum(axis=1) > 0
+        contributions = returns * weights
+        if drop in contributions:
+            contributions[drop] = 0.0
+        rets.extend(contributions.loc[active].sum(axis=1))
     if len(rets) < 2:
         return 0.0
-    arr = np.asarray(rets)
-    std = arr.std()
-    if std == 0 or not np.isfinite(std):
-        return 0.0
-    return float(arr.mean() / std * np.sqrt(252))
+    return _annualized_ratio(np.asarray(rets))
 
 
 def _cards_from_carrier(cfg, strat_name, factors, train_days, test_days, step_days,
@@ -323,8 +324,8 @@ def health_card(cfg: dict, train_days: int, test_days: int, step_days: int,
     """逐因子跑分窗归因，产出健康卡（每因子一行：单跑参考 + L1O 增量 IR 组内贡献）。
 
     方案 B：单跑卡保留作参考；**决策依据 = L1O 增量 IR**——对每个因子 f，
-    比较「全因子等权组合 IR」vs「去掉 f 后的组合 IR」，Δ=组内边际贡献。
-    只有删掉 f 组合才变差（Δ>0）的因子才保留；Δ≈0（冗余）或 Δ<0（拖累）→ drop/降权。
+    比较逆波动率加权组合与清零该因子贡献后的 IR。差值至少 0.02 时保留，
+    不高于 −0.02 时剔除，其余建议降权。
 
     suite：governance（默认，因子全集）| tsmom_ens（lookback 参数曲面四点，
     见 _SUITE_TSMOM_ENS 注释——同一 L1O 组合基准上对比集成 vs 单点）。
@@ -387,7 +388,7 @@ def health_card(cfg: dict, train_days: int, test_days: int, step_days: int,
             row["decision"] = "drop"
             row["reason"] = f"单跑样本外累计 {row['oos_total']:+.1%} 穿仓级灾难 → 直接 drop（不进 L1O）"
 
-    # 3) L1O 增量 IR：在健康组合上算。全因子等权→逆波动缩放组合 vs 去掉该因子。
+    # 3) 固定其余因子权重，比较清零单个因子贡献前后的 IR。
     healthy = [f for f in list(series_map.keys())
                if next((r["oos_total"] for r in rows if r["factor"] == f), 0.0) >= -0.30]
     # 即使全部被剔除，也要生成诊断列供 CSV 和终端共用。
