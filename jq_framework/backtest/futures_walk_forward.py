@@ -32,6 +32,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 import importlib
 import logging
 from pathlib import Path
@@ -293,40 +294,58 @@ def _extreme_day_stats(merged: dict, roi: dict[str, pd.Series],
                                      else float("nan")}
 
 
-def hold_days_stats(weights_log: dict[str, list[float]]) -> dict:
-    """同号串持仓统计（中短线 Phase 0d）。纯函数。
+def _summarize_holds(series: Iterable[list[float]]) -> dict:
+    """Pool runs across independent weight histories, one vote per run."""
+    days = longest = runs = 0
+    for weights in series:
+        previous = length = 0
+        for weight in weights:
+            sign = 1 if weight > 0 else (-1 if weight < 0 else 0)
+            if sign:
+                days += 1
+                if sign != previous:
+                    runs += 1
+                    length = 0
+                length += 1
+                if length > longest:
+                    longest = length
+            previous = sign
+    return {
+        "avg_hold_days": days / runs if runs else 0.0,
+        "max_hold_days": longest,
+        "n_runs": runs,
+    }
 
-    每品种权重序列的"连续同号串"（0 仓断串、变号即前串结束开新串）：
-    串长 = 每日重判框架下同向判定连续天数 ≈ 单次持仓天数。返回全品种
-    **全部串**（含被窗口截断的尾串）的等权平均 / 最长 / 串数。
-    截断偏短如实记录：样本末仍持仓的尾串被截断（均值略偏短）。
-    分窗语义：段首 bars 含 train 全历史 → 方向自段首首记录日即延续，
-    **同号串跨段自然连长**（段首只有重执行的换手成本、无强制空仓日；
-    唯一强制空仓日 = 全样本首记录日，0 根 bar）。故串长度量的是拼接
-    OOS 全轴上的连续判定串——长线（250 日动量串长数月）与短线候选
-    （1c gate"≤10 交易日"）在同一口径下可直接对比。
+
+def hold_days_stats(weights_log: dict[str, list[float]]) -> dict:
+    """统计一份持仓日志中每个品种连续同向的结算日数。
+
+    空仓或反手会结束当前持仓，同向加减仓不中断。日志末尾仍在持有的
+    仓位计至最后一次结算。输入不含分窗信息，传入拼接日志会跨窗计数。
+
+    Returns:
+        按段等权的平均天数、最长天数和总段数。全程空仓时均为零。
     """
-    runs: list[int] = []
-    for ws in weights_log.values():
-        cur_len, cur_sign = 0, 0
-        for w in ws:
-            s = 1 if w > 0 else (-1 if w < 0 else 0)
-            if s == 0:                      # 空仓：断串
-                if cur_len > 0:
-                    runs.append(cur_len)
-                cur_len, cur_sign = 0, 0
-            elif s == cur_sign:             # 同号延续
-                cur_len += 1
-            else:                           # 新方向（含首日）：前串结算
-                if cur_len > 0:
-                    runs.append(cur_len)
-                cur_sign, cur_len = s, 1
-        if cur_len > 0:                     # 尾串（被窗口截断，照计）
-            runs.append(cur_len)
-    if not runs:
-        return {"avg_hold_days": 0.0, "max_hold_days": 0, "n_runs": 0}
-    return {"avg_hold_days": sum(runs) / len(runs),
-            "max_hold_days": max(runs), "n_runs": len(runs)}
+    return _summarize_holds(weights_log.values())
+
+
+def _portfolio_holds(weights_log: dict, segments: list[dict]) -> dict:
+    """Count new positions at restarts and keep the joined direction history."""
+    joined = hold_days_stats(weights_log)
+    if len(segments) > 1:
+        holdings = _summarize_holds(
+            weights
+            for segment in segments
+            for weights in segment["weights_log"].values()
+        )
+    else:
+        holdings = joined
+    return {
+        **holdings,
+        "avg_direction_days": joined["avg_hold_days"],
+        "max_direction_days": joined["max_hold_days"],
+        "n_direction_runs": joined["n_runs"],
+    }
 
 
 def _vol_parity_capped_weights(raw_dirs: dict[str, float], vols: dict[str, float],
@@ -698,6 +717,9 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
         **全样本外 NAV**（每段从纯 test 起点、状态全新——含策略实例逐段重建，
         0c 段首状态重置；train 段只作信号的历史预热，无参数拟合）。
         per_window 按实际收益日汇总每窗，重叠收益归新窗。未分窗时返回空列表。
+    stats 中 avg_hold_days、max_hold_days、n_runs 按独立账户分段。
+    avg_direction_days、max_direction_days、n_direction_runs 允许跨窗
+    延续同向持仓，复现原有的拼接统计。两组均只计实际结算日。
     必需缓存缺失时抛出 StrictCacheMiss。策略或归因报错时停止回测。
     read_only: cache-only（X0/carry/rules 命中即读、不拉网不写）。绝对基准与
         复核用——carry 缓存过期走的是 2018 起逐日全量重拉（数小时网络），
@@ -906,13 +928,19 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
     # 中短线 Phase 0a：极端日标注与敏感性。**追加键**，不改共享 _stats
     # （A股零回归）；口径见 _extreme_day_stats docstring。
     stats.update(_extreme_day_stats(merged, roi))
-    # 中短线 Phase 0d：同号串持仓统计（追加键，同上零回归路线）
-    stats.update(hold_days_stats(weights_log))
+    stats.update(_portfolio_holds(weights_log, seg_results))
     if verbose:
         print(f"  极端日: {stats['extreme_days']} 天 / {stats['extreme_day_ratio']:.1%}"
               f"  剔除后年化 {stats['ann_return_ex_extreme']:+.2%}")
-        print(f"  持仓: 平均 {stats['avg_hold_days']:.1f} 天 / 最长 {stats['max_hold_days']}"
-              f" / {stats['n_runs']} 段（同号串口径，段末截断照计）")
+        print(
+            f"  窗内持仓平均 {stats['avg_hold_days']:.1f} 天，"
+            f"最长 {stats['max_hold_days']} 天，共 {stats['n_runs']} 段"
+        )
+        print(
+            f"  拼接后同向平均 {stats['avg_direction_days']:.1f} 天，"
+            f"最长 {stats['max_direction_days']} 天，"
+            f"共 {stats['n_direction_runs']} 段"
+        )
 
     # 归因
     attr_ret: dict[str, float] = {}
