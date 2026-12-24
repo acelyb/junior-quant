@@ -89,6 +89,8 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 
 按[期货交易费](../../docs/backtest.md#期货交易费怎么算)核对每次调仓。用上次执行仓位和本次风控后仓位复算成交额，检查退出品种、空头和换向。单边总费率为正时，费用率应等于报表换手率的两倍乘以单边总费率。若后续仓位也变了，先查扣费后净值是否触发风控。保留历史报告，按[费用算例](../../docs/code-quality.md#期货交易费用验收)运行 `python -m unittest tests.futures.test_futures_trade_cost tests.futures.test_sizing`。
 
+复查[极端日](../../docs/backtest.md#换月时怎样判断极端日)时，先核对各品种的换月日期和执行权重。换月观察留空，同日其他持仓仍可触发。用实际仓位的扣费前收益复算剔除后年化。保存旧报告，按[离线算例](../../docs/code-quality.md#期货极端日验收)运行 `python -m unittest tests.futures.test_extreme_rolls tests.futures.test_extreme_day tests.futures.test_rollover_pnl`。
+
 核对[持仓天数](../../docs/backtest.md#持仓天数为什么有两组)时，用 `per_window` 的起止日期切分每日执行权重。每窗重建仓位，空仓和反手都结束原持仓。对照历史报告时用 `avg_direction_days` 对应旧版的 `avg_hold_days`，保留旧文件。离线复查用 `python -m unittest tests.futures.test_holding_windows tests.futures.test_hold_days`。
 
 按[期货回测何时停止](../../docs/backtest.md#期货回测何时停止)判断缺失项。保留严格缓存设置，核对异常中的文件名。策略或归因报错时先复现首个异常。核对缺失交易规则时使用的默认保证金比例。按[因子净值计算规则](../../docs/backtest.md#期货因子净值怎么算)核对换月日和相邻日期。先把各品种当天的贡献相加，再按日期复利。用 `python -m unittest tests.futures.test_factor_settlement tests.futures.test_rollover_pnl` 复查。
