@@ -233,30 +233,52 @@ def effective_bets(shares: dict[str, float]) -> float:
     return 1.0 / s2 if s2 > 0 else 0.0
 
 
-def extreme_day_mask(roi: pd.Series, quantile: float = 0.99, window: int = 504,
-                     min_obs: int = 126) -> pd.Series:
-    """极端日标注（中短线 Phase 0a）：|roi| 超该品种过去 window 日（t-1 及以前）
-    |roi| 的 quantile 分位 → True。纯函数。
+def extreme_day_mask(
+    roi: pd.Series,
+    quantile: float = 0.99,
+    window: int = 504,
+    min_obs: int = 126,
+    *,
+    roll_mask: pd.Series | None = None,
+) -> pd.Series:
+    """标记绝对收益严格超过历史分位数的日期。
 
-    行情规则表不含涨跌停字段，使用历史绝对收益的分位数标记异常波动。
-    因果性：阈值 shift(1).rolling → 当日极端不抬高自身门槛；热身期有效观测
-    < min_obs（约半年）不标注（宁漏勿猜，晚上市品种前段不参与统计）。
+    Args:
+        roi: 单个品种按日期升序排列的收益率。
+        quantile: 历史绝对收益的分位数。
+        window: 当天之前最多使用的行情记录数，包含留空的记录。
+        min_obs: 窗内至少需要的有效收益数。
+        roll_mask: 按日期索引的布尔标记，True 表示换月。未标记时
+            保留原收益，缺失日期视为未标记。
+
+    Returns:
+        与收益率同索引的布尔序列。换月、非有限收益或历史不足时
+        不标记。换月和非有限收益不参与后续分位数计算。
     """
-    a = roi.abs()
-    thr = a.shift(1).rolling(window, min_periods=min_obs).quantile(quantile)
-    return (a > thr) & thr.notna()
+    moves = roi.abs().replace(np.inf, np.nan)
+    if roll_mask is not None:
+        # Keep the row so the lookback cannot reach past its original span.
+        rolls = roll_mask.reindex(roi.index, fill_value=False).fillna(False)
+        moves = moves.mask(rolls)
+    history = moves.shift(1).rolling(window, min_periods=min_obs)
+    threshold = history.quantile(quantile)
+    return moves.gt(threshold).fillna(False)
 
 
-def _extreme_day_stats(merged: dict, roi: dict[str, pd.Series],
-                       quantile: float = 0.99, window: int = 504,
-                       min_obs: int = 126) -> dict:
-    """组合级极端日统计（Phase 0a），追加进 stats 的键。纯函数。
+def _extreme_day_stats(
+    merged: dict,
+    roi: dict[str, pd.Series],
+    quantile: float = 0.99,
+    window: int = 504,
+    min_obs: int = 126,
+    *,
+    roll_masks: dict[str, pd.Series | None] | None = None,
+) -> dict:
+    """按实际持仓标记组合极端日，计算扣费前收益的敏感性。
 
-    极端日 = 任一持仓品种（|w|>0）当日被 extreme_day_mask 标记。
-    口径：组合收益用 port_ret_series（仓位 P&L、成本前——三次成本档下仓位
-    路径相同，极端日标注与成本无关）；敏感性 = 极端日收益置 0 后复利年化
-    （252 口径，与 _stats 年化一致，不含成本）。总收益近 0 时 ret_share
-    置 NaN。空 NAV → 全零/NaN 键，不抛错。
+    任一非零仓位的品种触发即计一天。同日其他品种的换月不影响判断。
+    极端日占比按结算日数计算，收益占比的分母为日收益之和，接近零时
+    留空。将极端日的组合收益置零，保留原天数，按 252 日复利年化。
     """
     nav_series = merged.get("nav_series") or []
     port_rets = merged.get("port_ret_series") or []
@@ -266,8 +288,14 @@ def _extreme_day_stats(merged: dict, roi: dict[str, pd.Series],
         return {"extreme_days": 0, "extreme_day_ratio": 0.0,
                 "extreme_ret_share": float("nan"),
                 "ann_return_ex_extreme": 0.0}
-    masks = {var: extreme_day_mask(roi[var], quantile, window, min_obs)
-             for var in weights_log if var in roi}
+    rolls = roll_masks or {}
+    masks = {
+        var: extreme_day_mask(
+            roi[var], quantile, window, min_obs, roll_mask=rolls.get(var)
+        )
+        for var in weights_log
+        if var in roi
+    }
     combo = []
     for i, row in enumerate(nav_series):
         hit = False
@@ -717,6 +745,8 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
         **全样本外 NAV**（每段从纯 test 起点、状态全新——含策略实例逐段重建，
         0c 段首状态重置；train 段只作信号的历史预热，无参数拟合）。
         per_window 按实际收益日汇总每窗，重叠收益归新窗。未分窗时返回空列表。
+    极端日诊断按结算使用的换月标记排除对应品种的观察值，
+    ann_return_ex_extreme 以实际仓位的扣费前收益计算。
     stats 中 avg_hold_days、max_hold_days、n_runs 按独立账户分段。
     avg_direction_days、max_direction_days、n_direction_runs 允许跨窗
     延续同向持仓，复现原有的拼接统计。两组均只计实际结算日。
@@ -927,11 +957,11 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
 
     # 中短线 Phase 0a：极端日标注与敏感性。**追加键**，不改共享 _stats
     # （A股零回归）；口径见 _extreme_day_stats docstring。
-    stats.update(_extreme_day_stats(merged, roi))
+    stats.update(_extreme_day_stats(merged, roi, roll_masks=roll_masks))
     stats.update(_portfolio_holds(weights_log, seg_results))
     if verbose:
         print(f"  极端日: {stats['extreme_days']} 天 / {stats['extreme_day_ratio']:.1%}"
-              f"  剔除后年化 {stats['ann_return_ex_extreme']:+.2%}")
+              f"  剔除后扣费前年化 {stats['ann_return_ex_extreme']:+.2%}")
         print(
             f"  窗内持仓平均 {stats['avg_hold_days']:.1f} 天，"
             f"最长 {stats['max_hold_days']} 天，共 {stats['n_runs']} 段"
