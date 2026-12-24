@@ -30,6 +30,8 @@ github_git fetch --no-recurse-submodules origin
 
 如有不同的推送地址、额外 URL 重写或仓库不匹配，先核实实际目标。凭据失效或权限不足时停止需要认证的步骤，一次说明所需登录或授权，不循环请求密码或 SSH 口令。不要打印、记录或在 URL 中嵌入令牌。
 
+发布前用 `git log --oneline origin/main..HEAD -- .github/workflows/` 检查每笔待推送提交，目标分支不同则替换 `main`。若涉及工作流文件，提前核对 GitHub CLI 当前 OAuth 登录的 `workflow` 权限。缺少时提示用户在本机执行一次 `gh auth refresh -h github.com -s workflow`。外部令牌按其授权方式核对工作流写权限。授权后刷新远端并复核源、目标及已有 PR，从受阻步骤继续。保留工作流变更与原提交序列。
+
 ## 确认授权
 
 一次可授权多项操作，做到最后一项就停。仓库、改动和目标明确时，已授权的步骤无需重复询问。询问流程或同意完善技能不授权发布。“继续”沿用已有授权，不扩大范围。
