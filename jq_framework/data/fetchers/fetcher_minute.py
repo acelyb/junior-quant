@@ -33,6 +33,7 @@ from .fetcher import (
     DataFetchError,
     _load_config,
     _cache_path,
+    _mark_checked,
     _need_refresh,
     _atomic_write_parquet,
 )
@@ -194,7 +195,7 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
                         print(f"[WARN] 分钟增量校验失败，降级返回缓存: {path.name} ({reason})；"
                               f"受控处理: python scripts/cache_reconcile.py --key {key}",
                               flush=True)
-                        path.touch()
+                        _mark_checked(path)
                         return cached
                 else:
                     merged = new
@@ -205,8 +206,8 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
                 if _rev:
                     _record_revisions(cache_dir, key, _rev)
                 return merged
-            # 新窗口为空（非交易时段等），刷新 mtime 标记本次检查过
-            path.touch()
+            # 新窗口为空（非交易时段等），单独标记本次检查过
+            _mark_checked(path)
             return cached
         except Exception as e:
             # 网络/限流/解析失败（含源返回空）：降级返回缓存，不中断回测。
@@ -221,7 +222,7 @@ def get_stock_minute(symbol: str, freq: str = "5", adjust: str = "qfq",
                     f"python scripts/prewarm_cache.py --minute（孤本历史会丢失，仅最后手段）") from e
             print(f"[WARN] 分钟增量拉取失败，降级返回缓存: {path.name}: {str(e)[:80]}",
                   flush=True)
-            path.touch()
+            _mark_checked(path)
             return cached
 
     # 3) 全量路径：**仅无缓存时**直写（冷启动）。有缓存的兜底在上面已闭环。
