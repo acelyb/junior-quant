@@ -33,6 +33,7 @@ from jq_framework.factors.composite_ml import composite_score_ml
 from jq_framework.backtest.limits import is_tradeable, close_limit_up
 from jq_framework.backtest.execution import vol_relative_weights
 from jq_framework.risk.manager import RiskManager
+from jq_framework.data.fetchers import reviewed
 from jq_framework.signals.ml_model_store import (
     resolve_serving_universe, build_production_factors, load_model_artifact,
     serving_train_start,
@@ -171,6 +172,7 @@ def run_daily_portfolio(cfg: dict, prev_holdings: list[str] | None = None,
         limit_up: T 日已涨停的 symbol 集合（次日开盘大概率买不进，报告标注）。
     """
     mf = cfg["multifactor"]
+    reviewed.check_request(cfg, read_only, as_of)
     universe = resolve_serving_universe(cfg)  # ml_serving.universe 显式优先（防 config 漂移换池）
     weighting = weighting or mf.get("walk_forward", {}).get("weighting", "static")
 

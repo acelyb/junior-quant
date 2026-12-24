@@ -32,7 +32,7 @@ flowchart LR
 
 ### 缺值和计算失败怎么区分
 
-[走步回测](../jq_framework/backtest/walk_forward.py)与[单因子 IC](../jq_framework/factors/ic.py)共用 `build_series_cache`。没提供 `calc_series` 或它返回 `None` 时，按股票逐点计算。方法抛错时停止，先检查首个异常。行业信息不足时沿用原值，回归求解报错时停止。
+[走步回测](../jq_framework/backtest/walk_forward.py)与[单因子 IC](../jq_framework/factors/ic.py)共用 `build_series_cache`。没提供 `calc_series` 或它返回 `None` 时，按股票逐点计算。绑定[只读财报快照](data.md)的因子也必须逐点校验截止日和字段，不构建或读取预计算序列；缺少证据时停止排名。方法抛错时停止，先检查首个异常。行业信息不足时沿用原值，回归求解报错时停止。
 
 单因子和组合 IC 都先过滤空行情，再从有效股票构建日期轴。非空行情缺少必需列会报错。
 

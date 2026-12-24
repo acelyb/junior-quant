@@ -118,6 +118,8 @@ class FactorBase(ABC):
     industry_neutral: bool = False
     # 是否依赖基本面数据（子类按需开启，调用方据此决定是否拉取/注入 fund_data）
     is_fundamental: bool = False
+    fundamental_field: str | None = None
+    reviewed_through: pd.Timestamp | None = None
     # 因子大类（由 load_factor 从 config 注入；空串=未设置，回退到 name）
     # 用于 twolevel 合成：族内正交 + 族间风险预算。flat 模式下被忽略
     family: str = ""
@@ -170,14 +172,20 @@ class FactorBase(ABC):
     def calc_value(self, df: pd.DataFrame, symbol: str | None = None,
                    date=None) -> float | None:
         """统一入口：按子类 calc 签名自动适配，只传它接受的参数。价量因子零侵入。"""
-        if self._calc_accepts_symbol or self._calc_accepts_date:
-            kwargs = {}
-            if self._calc_accepts_symbol:
-                kwargs["symbol"] = symbol
-            if self._calc_accepts_date:
-                kwargs["date"] = date
-            return self.calc(df, **kwargs)
-        return self.calc(df)
+        if self.reviewed_through is not None:
+            if date is None or pd.isna(date) or date > self.reviewed_through:
+                raise ValueError(f'Outside reviewed period: {symbol} {date}')
+        kwargs = {}
+        if self._calc_accepts_symbol:
+            kwargs['symbol'] = symbol
+        if self._calc_accepts_date:
+            kwargs['date'] = date
+        value = self.calc(df, **kwargs)
+        if self.reviewed_through is not None and (
+                value is None or not np.isfinite(value)):
+            raise ValueError(
+                f'Unverified {self.fundamental_field}: {symbol} {date}')
+        return value
 
     def calc_cross_section(self, price_dfs: dict[str, pd.DataFrame],
                            series_cache: dict[str, pd.Series] | None = None) -> pd.Series:
@@ -207,7 +215,8 @@ class FactorBase(ABC):
                 date = df.index[-1]
             else:
                 date = None
-            if series_cache is not None and sym in series_cache:
+            if (self.reviewed_through is None and series_cache is not None
+                    and sym in series_cache):
                 fv = series_cache[sym].get(date) if date is not None else None
             else:
                 fv = self.calc_value(df, symbol=sym, date=date)
@@ -241,9 +250,12 @@ def build_series_cache(
 ) -> dict[str, pd.Series]:
     """为走步回测和 IC 构建按股票、日期索引的因子序列。
 
-    只有未提供向量化方法或返回 None 的股票才回退逐点计算。
+    快照因子必须逐点校验。其他因子未提供向量化方法或返回 None 时逐点计算。
     因子计算抛出的异常交由调用方处理。
     """
+    # 逐点检查快照截止日与缺值，不能由预计算序列绕过。
+    if getattr(factor, "reviewed_through", None) is not None:
+        return {}
     calculate = getattr(factor, "calc_series", None)
     if calculate is None:
         return {}

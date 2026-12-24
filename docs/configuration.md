@@ -1,5 +1,7 @@
 # 配置指南 · 这次运行到底读了什么
 
+可选的 `multifactor.indicator_snapshot` 绑定[只读财报快照](data.md#如何固定财报版本)。不设置时沿用原数据接口。
+
 改配置前先认清入口。[演示程序](../jq_framework/examples/run_demo.py)直接构造模拟行情和因子。下面的文件查找顺序只适用于调用 [find_config](../jq_framework/config/loader.py) 的入口。
 
 ## 先确认文件
