@@ -89,6 +89,8 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 
 按[期货交易费](../../docs/backtest.md#期货交易费怎么算)核对每次调仓。用上次执行仓位和本次风控后仓位复算成交额，检查退出品种、空头和换向。单边总费率为正时，费用率应等于报表换手率的两倍乘以单边总费率。若后续仓位也变了，先查扣费后净值是否触发风控。保留历史报告，按[费用算例](../../docs/code-quality.md#期货交易费用验收)运行 `python -m unittest tests.futures.test_futures_trade_cost tests.futures.test_sizing`。
 
+核对[持仓天数](../../docs/backtest.md#持仓天数为什么有两组)时，用 `per_window` 的起止日期切分每日执行权重。每窗重建仓位，空仓和反手都结束原持仓。对照历史报告时用 `avg_direction_days` 对应旧版的 `avg_hold_days`，保留旧文件。离线复查用 `python -m unittest tests.futures.test_holding_windows tests.futures.test_hold_days`。
+
 按[期货回测何时停止](../../docs/backtest.md#期货回测何时停止)判断缺失项。保留严格缓存设置，核对异常中的文件名。策略或归因报错时先复现首个异常。核对缺失交易规则时使用的默认保证金比例。按[因子净值计算规则](../../docs/backtest.md#期货因子净值怎么算)核对换月日和相邻日期。先把各品种当天的贡献相加，再按日期复利。用 `python -m unittest tests.futures.test_factor_settlement tests.futures.test_rollover_pnl` 复查。
 
 多窗口对照应分别验证[汇总净值和段内原值](../../docs/backtest.md#分窗归因怎样拼接)。对照同一回测的健康卡和 `factor_stats`，逐因子核对累计收益与夏普。按[健康卡权重规则](../../docs/backtest.md#健康卡怎样确定当天的因子权重)从每窗期初本金 1 还原首笔收益。检查当天权重只用此前的结算日，移除因子时其余权重和统计日期不变。保留历史报告，指定新的 `--out` 路径。用 `python -m unittest tests.futures.test_health_timing tests.futures.test_futures_failures tests.futures.test_roll_yield_failures tests.futures.test_factor_health` 离线验证。
