@@ -37,6 +37,8 @@ def run_ic_analysis(cfg: dict, universe: str | None = None,
     返回 {name: {summary, ic_series}}
     """
     mf = cfg["multifactor"]
+    if 'indicator_snapshot' in mf:
+        raise ValueError('IC report does not support indicator snapshots')
     universe = universe or mf["universe"]
     syms = get_index_constituents(universe)
 

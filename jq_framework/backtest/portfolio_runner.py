@@ -73,6 +73,8 @@ def run_portfolio_backtest(
         组合与基准绩效、期末实际持仓名单、费用率之和、调仓和风控统计。
     """
     mf = cfg["multifactor"]
+    if 'indicator_snapshot' in mf:
+        raise ValueError('Use read-only walk_forward for indicator snapshots')
     universe = universe or mf["universe"]
     bt = mf["backtest"]
 

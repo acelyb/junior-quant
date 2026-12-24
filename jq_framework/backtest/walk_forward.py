@@ -33,6 +33,7 @@ from jq_framework.data.fetchers.fetcher import (get_index_constituents, describe
                                                 validate_constituent_provenance,
                           get_batch_daily, get_index_daily, get_stock_industry_map,
                           get_index_real_daily)
+from jq_framework.data.fetchers import reviewed
 from jq_framework.data.fetchers.constituent_history import load_membership_timeline
 from jq_framework.data.fetchers.fetcher_fundamental import build_fundamental_data
 from jq_framework.factors import base as factor_base
@@ -1031,6 +1032,7 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
         train_days, test_days, step_days
     )
     mf = cfg["multifactor"]
+    reviewed.check_request(cfg, read_only, mf.get('backtest', {}).get('end'))
     universe = universe or mf["universe"]
     bt = mf["backtest"]
     wf_cfg = mf.get("walk_forward", {})
@@ -1256,7 +1258,9 @@ def run_walk_forward(cfg: dict, universe: str | None = None,
 
     # 基本面因子数据注入（若有任何 is_fundamental 因子）
     has_fund = any(getattr(f, "is_fundamental", False) for f, _ in factors)
-    if has_fund:
+    if has_fund and 'indicator_snapshot' in mf:
+        reviewed.attach(cfg, factors, all_syms, read_only=read_only)
+    elif has_fund:
         if verbose:
             print("拉取基本面数据（估值+财务）注入基本面因子 ...")
         fund_options = {}

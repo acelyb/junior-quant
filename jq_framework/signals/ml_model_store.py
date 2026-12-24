@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from jq_framework.data.fetchers import reviewed
 from jq_framework.factors import base as factor_base
 from jq_framework.factors.composite import load_factor
 
@@ -99,7 +100,9 @@ def _factor_spec_list(cfg: dict) -> list[dict]:
     顺序不同=契约破坏）。只做 spec 展开不实例化、不拉数据，供契约比对复用。
     返回 [{"module","class","params"}]（params 已含 aug 的 feature 键）。
     """
-    return [{"module": spec["module"], "class": spec["class"],
+    identity = reviewed.contract(cfg)
+    binding = {'indicator_snapshot': identity} if identity else {}
+    return [{**binding, "module": spec["module"], "class": spec["class"],
              "params": spec.get("params", {}), "weight": spec.get("weight", 1.0)}
             for spec in _production_factor_specs(cfg)]
 
@@ -107,7 +110,9 @@ def _factor_spec_list(cfg: dict) -> list[dict]:
 def _canonical(specs: list[dict]) -> list[str]:
     """装配契约的规范形（params 键序无关；weight 不进契约——ML 特征与权重无关，
     静态权重调整不该判死一个 ML artifact）。用于逐字比对。"""
-    return [json.dumps({"module": s["module"], "class": s["class"], "params": s.get("params", {})},
+    return [json.dumps({"module": s["module"], "class": s["class"],
+                        "params": s.get("params", {}),
+                        "indicator_snapshot": s.get("indicator_snapshot")},
                        sort_keys=True, ensure_ascii=False) for s in specs]
 
 
@@ -193,6 +198,12 @@ def build_production_factors(cfg: dict, syms: list[str] | None = None,
 
     # 基本面因子数据注入（镜像 L708-722）
     has_fund = any(getattr(f, "is_fundamental", False) for f, _ in factors)
+    identity = reviewed.contract(cfg)
+    if has_fund and identity:
+        reviewed.attach(cfg, factors, syms or [], read_only=read_only)
+        if diag is not None:
+            diag['indicator_snapshot'] = identity
+        return factors
     if has_fund and not syms:
         print("[ML-SERVING WARN] 含基本面因子但未传 syms：基本面注入为空、覆盖率门跳过，"
               "基本面特征将全空（调用方应显式传标的池）", file=sys.stderr, flush=True)
@@ -330,6 +341,12 @@ def load_model_artifact(cfg: dict, available_dates=None,
     meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
     if as_of is not None and pd.Timestamp(meta["data_end"]) > pd.Timestamp(as_of):
         _fail(f"历史回放拒绝未来模型：训练末日 {meta['data_end']} 晚于回放日 {as_of}")
+    identity = reviewed.contract(cfg)
+    saved_specs = meta.get('factor_specs', [])
+    if (identity and not saved_specs) or any(
+        spec.get('indicator_snapshot') != identity for spec in saved_specs
+    ):
+        _fail(f'财报快照与训练版本不一致，请使用同版模型：{d.name}')
     # 历史回放先做日期红线，再加载 LightGBM 文件，避免把明显非法的未来模型
     # 读入内存；生产路径（as_of=None）保持原加载顺序。
     if meta.get("ensemble"):

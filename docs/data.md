@@ -87,6 +87,12 @@ flowchart TD
 
 **验证入口**　用[数据完整性测试](../tests/test_data_integrity.py)核对写入与更新，用[历史成分测试](../tests/test_constituent_history.py)和[财务归档测试](../tests/test_financial_archive.py)核对历史边界。
 
+### 如何固定财报版本
+
+可在 `multifactor.indicator_snapshot` 同时指定 `path`（相对运行目录或本机路径）、`sha256`（64 位小写十六进制摘要）和 `through`（证据覆盖截止日）。[只读装配](../jq_framework/data/fetchers/reviewed.py)要求 `read_only=True`，校验文件摘要，拒绝超期请求和不支持的基本面字段。市值仍从估值表读取，ROE、营收同比按各自对应的公告版本读取。停止或争议节点保留缺值，不能用上一份有效财报补齐。
+
+模型标识使用摘要和截止日，不含本机路径。使用已有模型时必须核对输入版本。行情快照不包含这项保证；固定文件只能复现其内容，仍需另外验证历史披露覆盖。
+
 ## 展期数据缺失时如何处理
 
 [期货取数](../jq_framework/data/fetchers/fetcher_futures.py)用主连交易日历逐日请求展期收益率。先区分是否有交易日，再看多少天有有效观测。
