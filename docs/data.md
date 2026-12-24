@@ -83,6 +83,8 @@ flowchart TD
 
 [分钟行情](../jq_framework/data/fetchers/fetcher_minute.py)、[资金流](../jq_framework/data/fetchers/fetcher_fundflow.py)和[一致预期](../jq_framework/data/fetchers/fetcher_consensus.py)有各自的数据接口。接入前核对[额外依赖与限制](../README.md#数据源附加依赖)。冻结一份日线缓存不能证明其他来源也已冻结。
 
+行情增量为空或降级沿用缓存时，检查时间单独存入缓存目录的 `.checked/<文件名>.ttl`，通过临时文件原子替换。它只对设备号、文件号、大小和修改时间均匹配的行情生效，不改变行情文件的修改时间或冻结指纹。标记缺失、过期或损坏时按行情文件本身判定；严格只读回放不依赖标记。共享缓存禁止原地改写或直接刷新文件时间。
+
 **验证入口**　用[数据完整性测试](../tests/test_data_integrity.py)核对写入与更新，用[历史成分测试](../tests/test_constituent_history.py)和[财务归档测试](../tests/test_financial_archive.py)核对历史边界。
 
 ## 展期数据缺失时如何处理

@@ -121,12 +121,53 @@ def _assert_raw_append_only(path: Path, df: pd.DataFrame) -> None:
             f"原始缓存已有日期的值发生变化，拒绝覆盖: {path.name}; {exc}") from exc
 
 
+def _cache_version(info: os.stat_result) -> bytes:
+    """检查时间只对同一文件版本生效，硬链接数量变化不影响版本。"""
+    return (
+        f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
+    ).encode("ascii")
+
+
+def _check_path(path: Path) -> Path:
+    return path.parent / ".checked" / f"{path.name}.ttl"
+
+
+def _mark_checked(path: Path) -> None:
+    """原子发布检查时间，避免直接改写快照共享的行情或旧标记。"""
+    marker = _check_path(path)
+    try:
+        version = _cache_version(path.stat())
+        marker.parent.mkdir(exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=marker.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(version)
+            os.replace(tmp, marker)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    except OSError as exc:
+        # 空增量时仍返回有效缓存，不能因标记失败转入全量重拉。
+        _LOGGER.warning("无法记录缓存检查时间 %s: %s", path.name, exc)
+
+
 def _need_refresh(path: Path, max_cache_days: int) -> bool:
-    """缓存是否过期（age > max_cache_days）。用于快路径判断是否走增量。"""
-    if not path.exists():
+    """行情及其同版检查记录均超过有效期时才请求刷新。"""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
         return True
-    age = datetime.now() - datetime.fromtimestamp(path.stat().st_mtime)
-    return age > timedelta(days=max_cache_days)
+    now = datetime.now()
+    ttl = timedelta(days=max_cache_days)
+    if now - datetime.fromtimestamp(info.st_mtime) <= ttl:
+        return False
+    try:
+        with _check_path(path).open("rb") as stream:
+            if stream.read(128) != _cache_version(info):
+                return True
+            checked = os.fstat(stream.fileno()).st_mtime
+    except OSError:
+        return True
+    return now - datetime.fromtimestamp(checked) > ttl
 
 
 def _need_full_refresh(path: Path, full_refresh_days: int) -> bool:
@@ -765,7 +806,7 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
     - 有效期内（max_cache_days）：直接读缓存，不碰网络（最快路径）
     - 过期但距上次全量未超过 full_refresh_days：增量补新数据，带重叠日校验——
       两段 close 在重叠日不一致（除权→qfq 重定锚）则该股全量重拉；空窗
-      （周末/节假日/停牌）touch 返回缓存不重拉（审计#2/#13，2026-09-24 修）
+      （周末/节假日/停牌）记录检查时间并返回缓存，不重拉（审计#2/#13）
     - 超过 full_refresh_days / 无缓存 / 检出复权基准漂移：全量重拉（刷新 qfq 基准）
 
     read_only: 只读缓存，不联网、不写入、不迁移。缺键时抛出 StrictCacheMiss。
@@ -851,7 +892,7 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
                     inc = _fetch_stock_daily_raw(symbol, inc_start, end, adjust)
                 except DataFetchError as e:
                     # 空增量窗（周末/节假日/停牌/退市）：双源明确"返回空" → 非错误，
-                    # touch 标记后返回缓存（审计#13：原实现该 raise 被外层 except 吞掉
+                    # 标记后返回缓存（审计#13：原异常被外层捕获
                     # → 意外落到全量路径重拉全史，数小时+封IP风险）。网络类错误
                     # （非"返回空"）继续外抛 → 走外层原全量重试路径，不被误当空窗。
                     if "返回空" not in str(e):
@@ -877,8 +918,8 @@ def get_stock_daily(symbol: str, start: str = "2020-01-01", end: str | None = No
                         if bridge_meta is not None:
                             _record_bridge(cache_dir, key, bridge_meta)
                         return merged
-                    # 增量拉取为空（如周末/节假日/停牌），刷新 mtime 标记本次检查过
-                    path.touch()
+                    # 增量拉取为空（如周末/节假日/停牌），单独标记本次检查过
+                    _mark_checked(path)
                     return cached
                 # rebase=True → 落到下方全量路径整体重定基准
         except Exception:
@@ -1000,19 +1041,19 @@ def get_futures_daily(symbol: str, start: str | None = None, end: str | None = N
                         print(f"[WARN] 期货主连增量校验失败，降级返回缓存: {path.name} ({reason})；"
                               f"受控处理: python scripts/cache_reconcile.py --key {key}",
                               flush=True)
-                        path.touch()
+                        _mark_checked(path)
                         return cached
                     _atomic_write_parquet(path, merged)
                     if _rev:
                         _record_revisions(cache_dir, key, _rev)
                     return merged
-                path.touch()  # 无新数据，刷新 mtime 标记已检查
+                _mark_checked(path)  # 无新数据，单独标记已检查
                 return cached
         except Exception as e:
             # 网络/源故障（含返回空）：降级返回缓存，不中断回测
             print(f"[WARN] 期货主连增量拉取失败，降级返回缓存: {path.name}: {str(e)[:80]}",
                   flush=True)
-            path.touch()
+            _mark_checked(path)
             return cached
 
     # 3) 全量路径：无缓存 / 超 full_refresh_days。合并而非覆盖（孤本保护）。
@@ -1619,22 +1660,22 @@ def get_index_real_daily(index_name: str, start: str = "2015-01-01", end: str | 
                             print(f"[WARN] 指数增量校验失败，降级返回缓存: {path.name} ({reason})；"
                                   f"受控处理: python scripts/cache_reconcile.py --key {key}",
                                   flush=True)
-                            path.touch()
+                            _mark_checked(path)
                             return cached
                         _atomic_write_parquet(path, merged)
                         if _rev:
                             _record_revisions(cache_dir, key, _rev)
                         return merged
-                    path.touch()  # 无新数据，刷新 mtime 标记已检查
+                    _mark_checked(path)  # 无新数据，单独标记已检查
                     return cached
                 except Exception as e:
                     # 网络/源故障（含"返回空"）：降级返回缓存，不中断回测。
                     # 原 except DataFetchError: raise 连空窗兜底都拦掉了（P0-1）。
                     print(f"[WARN] 指数增量拉取失败，降级返回缓存: {path.name}: {str(e)[:80]}",
                           flush=True)
-                    path.touch()
+                    _mark_checked(path)
                     return cached
-            path.touch()
+            _mark_checked(path)
             return cached
 
     # 3) 全量路径：无缓存 / 超过 full_refresh_days（也用于刷新历史）。

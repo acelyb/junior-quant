@@ -43,6 +43,7 @@ from jq_framework.data.fetchers.fetcher import (
     _cache_path,
     _load_config,
     _need_full_refresh,
+    _mark_checked,
     _need_refresh,
     _normalize_futures,
 )
@@ -146,20 +147,20 @@ def get_futures_contract_daily(symbol: str, start: str | None = None,
                         print(f"[WARN] 期货增量校验失败，降级返回缓存: {path.name} ({reason})；"
                               f"受控处理: python scripts/cache_reconcile.py --key {key}",
                               flush=True)
-                        path.touch()
+                        _mark_checked(path)
                         return cached
                     _atomic_write_parquet(path, merged)
                     if _rev:
                         _record_revisions(cache_dir, key, _rev)
                     return merged
-                path.touch()
+                _mark_checked(path)
                 return cached
         except Exception as e:
             # 网络/源故障（含"返回空"：到期合约源可能已不提供）：降级返回缓存。
             # 原 except DataFetchError: raise 连空窗兜底都拦掉了。
             print(f"[WARN] 期货增量拉取失败，降级返回缓存: {path.name}: {str(e)[:80]}",
                   flush=True)
-            path.touch()
+            _mark_checked(path)
             return cached
 
     # 3) 全量路径：合并而非覆盖（到期合约历史是孤本；空全量绝不覆盖非空缓存）
