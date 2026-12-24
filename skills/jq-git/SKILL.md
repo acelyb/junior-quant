@@ -7,6 +7,29 @@ description: 在 junior-quant 创建分支、提交、推送、创建或更新 P
 
 先读[开发工作流](../jq-workflow/SKILL.md)。操作远端前用 `git remote -v` 和 `gh repo view --json nameWithOwner` 核对目标仓库。以下命令在本仓根目录执行，尖括号内容替换为实际值。
 
+## GitHub 认证与传输
+
+默认优先用 GitHub CLI，复用已有登录。先用 `gh auth status --hostname github.com` 核对当前账号，仓库、PR、检查与 API 用 `gh`。Git 抓取和获准的推送也优先复用 `gh auth git-credential`。即使 origin 使用 SSH，也只在本次命令中切到 HTTPS，不改远端、全局配置或系统凭据。
+
+```bash
+github_git() (
+  export GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=false
+  repo=$(gh repo view --json nameWithOwner -q .nameWithOwner) || exit 1
+  url="https://github.com/$repo.git"
+  origin=$(git remote get-url origin) || exit 1
+  case "$origin" in
+    "$url"|"${url%.git}"|"git@github.com:$repo.git"|"git@github.com:$repo") ;;
+    *) exit 1 ;;
+  esac
+  test "$(git remote get-url --push --all origin)" = "$origin" || exit 1
+  git -c "url.$url.insteadOf=$origin" -c credential.helper= \
+    -c 'credential.helper=!gh auth git-credential' "$@"
+)
+github_git fetch --no-recurse-submodules origin
+```
+
+如有不同的推送地址、额外 URL 重写或仓库不匹配，先核实实际目标。凭据失效或权限不足时停止需要认证的步骤，一次说明所需登录或授权，不循环请求密码或 SSH 口令。不要打印、记录或在 URL 中嵌入令牌。
+
 ## 确认授权
 
 一次可授权多项操作，做到最后一项就停。仓库、改动和目标明确时，已授权的步骤无需重复询问。询问流程或同意完善技能不授权发布。“继续”沿用已有授权，不扩大范围。
@@ -33,13 +56,22 @@ description: 在 junior-quant 创建分支、提交、推送、创建或更新 P
 
 执行“全流程合入”时，先合入上游改动并逐笔核验，再用实际合入的版本更新依赖。即使下游只有版本变化，也要完成其提交、推送、PR、合入和核验。上游已合入时先确认对应版本，跳过已完成的步骤。无需同步版本时只处理本次有改动的仓库。排除无关提交和工作区改动。
 
+## 阶段性合入
+
+用户确认了具体的分阶段合入方案后，按该方案的范围和顺序执行。单纯询问能否合入只做评估。每次发布前用 GitHub CLI 复用现有登录，核对最新目标和远端源分支，已有 PR 优先复用。
+
+1. 在开发分支记录本地和远端基线、已有提交与未提交文件（含未跟踪文件）。变基前逐仓备份，变基后核对每笔提交、恢复的文件及重叠修改。保留备份至核验完成。已发布历史有分叉时优先另建分支保留原序列，不自动强推。
+2. 审查基线以来的提交和工作区差异，按独立改动拆分提交，保留未完成工作的边界。新文件也要做整文件格式、类型和回归检查。核对目标分支新改动对接口、结果和文档的影响。
+3. 从工作流实际检出的版本确定依赖顺序。上游接口先单独走 PR，核实逐笔合入后，下游固定到实际生效的完整 SHA，重跑对应检查再合入。回写依赖指针时从最新目标新建分支，单独提 PR，避免已变基的源提交重复进入历史。
+4. 每阶段都按下文检查授权、CI、审批及逐笔合入结果。记录每个 PR 的源序列、实际落点和未发布项。失败时先查原因，恢复时从首个未完成步骤继续。
+
 ## 开发和发布
 
 按授权选择步骤。仅推送时核对已有提交，不新增提交。提交前检查暂存区，已有无关改动时保留原状，隔离本次改动后再提交。
 
-1. **新任务。** 保留已有工作，执行 `git fetch --no-recurse-submodules origin`。除非用户指定其他基线，在干净的工作区用 `git switch --no-track -c <新分支> origin/main` 创建短期分支。继续已有任务时先核实当前开发分支。
+1. **新任务。** 保留已有工作，执行 `github_git fetch --no-recurse-submodules origin`。除非用户指定其他基线，在干净的工作区用 `git switch --no-track -c <新分支> origin/main` 创建短期分支。继续已有任务时先核实当前开发分支。
 2. **提交与推送前检查。** 按[公开内容边界](../jq-workflow/SKILL.md#公开内容边界)检查改动，按[分级验收](../jq-validation/SKILL.md)验证，再按[提交检查](#提交检查)核对暂存内容和提交信息。推送前刷新远端引用，用 `git rev-list --left-right --count origin/<目标分支>...HEAD` 查看落后数和新增数，用 `git log --merges origin/<目标分支>..HEAD` 和 `git diff --stat origin/<目标分支>...HEAD` 核对历史与范围。目标有更新或历史分叉时先检查变化及冲突。不要为同步目标分支额外创建合并提交。
-3. **发布开发分支。** 获准推送后核对源分支，用 `git push -u origin <开发分支>` 发布。涉及依赖时，确认所引用的版本已可从上游获取。
+3. **发布开发分支。** 获准推送后核对源分支，用 `github_git push -u origin <开发分支>` 发布。涉及依赖时，确认所引用的版本已可从上游获取。
 4. **创建 PR。** 获准后先按源仓库、源分支和目标分支查找打开的 PR。复用匹配项，没有才用 `gh pr create --base <目标分支> --head <开发分支> --title "<标题>" --body "<说明>"` 新建。填写变更、验证结果和未验证范围。核对 GitHub 的 `base` 是目标分支、`compare` 是已推送的开发分支且 SHA 与预期一致，在 `Files changed` 复核改动。说明依赖关系，公开描述遵守[公开内容边界](../jq-workflow/SKILL.md#公开内容边界)。
 5. **检查合入条件。** 用 `gh repo view --json rebaseMergeAllowed` 核实允许变基，再核对分支规则、PR 源和目标、检查与审批。下方查询中 `rebaseable` 为 `null` 时稍后重查，为 `false` 时报告无法逐笔变基。`mergeable=true` 不能替代该检查。
 6. **合入前复核。** 按[保留每一笔提交](#保留每一笔提交)核对源提交。等待必要的 CI 和审批完成，核对最新源 SHA 上的结果。检查失败、存在冲突、审批不满足或无法确认规则时停止合入，不绕过保护。源或目标 SHA 变化时重新核对差异、授权范围和检查结果。`--match-head-commit` 只锁定源版本。
