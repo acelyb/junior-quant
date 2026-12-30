@@ -135,7 +135,7 @@ python -m mypy jq_framework
 
 [历史信号对账](signals.md#如何核对历史信号)用信号日关联开盘后持仓。用 `python -m unittest tests.test_signal_evidence tests.test_ml_history_gate tests.test_stock_open` 离线检查拒单空仓、缺报价留仓和缺执行记录。
 
-[股票开盘执行器](backtest.md#开盘时哪些钱能买入)已纳入 mypy 检查。[现金账测试](../tests/test_stock_open_accounting.py)按成交明细独立核对现金、持仓和手续费。[缺价测试](../tests/test_stock_open_missing.py)检查两种缺值表示下的风控、成交和收益。
+[股票开盘执行器](backtest.md#开盘时哪些钱能买入)已纳入 mypy 检查。[现金账测试](../tests/test_stock_open_accounting.py)按成交明细独立核对现金、持仓和手续费。把留仓权重设为 `math.nextafter(1.0, 0.0)`，让卖出因停牌受阻。次日触发止损时，检查首日没有买入、买入费用或虚假持仓，次日没有向这些目标再投资。另测部分仓位上限、预算边界两侧、分层成交和有充足资金的微小订单。[缺价测试](../tests/test_stock_open_missing.py)检查两种缺值表示下的风控、成交和收益。
 
 ## 走步分窗参数
 

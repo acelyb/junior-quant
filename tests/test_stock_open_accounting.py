@@ -1,13 +1,14 @@
 """Independent cash and order checks for the single-layer opening auction."""
 
 import copy
+import math
 import random
 import unittest
 from unittest import mock
 
 import pandas as pd
 
-from jq_framework.backtest import execution
+from jq_framework.backtest import execution, layered
 from jq_framework.risk import manager
 
 _ENTRY = pd.Timestamp("2024-01-02")
@@ -128,6 +129,131 @@ class OpenAccountingTest(unittest.TestCase):
         self.assertEqual(
             recovered[1:3], ({}, [("A", "sell", 0.5, 100.0, "passive")])
         )
+
+    def test_blocked_sale_cannot_seed_stop_reinvestment(self) -> None:
+        """No new position or buy quote may result from a cash residual."""
+        almost_full = math.nextafter(1.0, 0.0)
+        book = {"A": _position(almost_full)}
+        target = {"B": 0.5, "C": 0.5}
+        prices = {"A": _bar(volume=0), "B": _bar(), "C": _bar(110)}
+        post, pending, fills, fee, rejected = self._trade(
+            book, target, prices, buy=0.001
+        )
+        self.assertEqual(post, book)
+        self.assertEqual(pending, {"A": 0.0})
+        self.assertEqual((fills, fee), ([], 0.0))
+        self.assertEqual(rejected, {"sell": 1, "buy": 0})
+
+        # The first tradable stop exit has no remaining reinvestment pool.
+        tomorrow = _OPEN + pd.Timedelta(days=1)
+        bars = {s: _bar(94.0 if s == "A" else 100.0) for s in prices}
+        for frame in bars.values():
+            frame.loc[1, "date"] = tomorrow
+        result = execution.execute_stock_open(
+            post,
+            None,
+            pending,
+            tomorrow,
+            bars,
+            manager.RiskManager(stop_loss=0.05, take_profit=None),
+            0.001,
+            0.002,
+        )
+        self.assertEqual(result[:2], ({}, {}))
+        self.assertEqual(
+            result[2], [("A", "sell", almost_full, 94.0, "stop_loss")]
+        )
+        self.assertEqual(result[3], almost_full * 0.002)
+
+    def test_frozen_target_has_no_roundoff_room(self) -> None:
+        """A nearly filled exposure cap also binds with ample free cash."""
+        for cap in (0.5, 1e-12):
+            with self.subTest(cap=cap):
+                book = {"A": _position(math.nextafter(cap, 0.0))}
+                result = self._trade(
+                    book, {"B": cap}, {"A": _bar(volume=0), "B": _bar()}
+                )
+                self.assertEqual(result[:4], (book, {"A": 0.0}, [], 0.0))
+
+    def test_tiny_funded_orders_keep_their_size(self) -> None:
+        """Small absolute sizes and real residual cash remain tradable."""
+        prices = {"A": _bar(volume=0), "B": _bar(), "C": _bar()}
+        amount = 2.0**-55
+        result = self._trade({}, {"B": amount}, prices)
+        self.assertEqual(result[2], [("B", "buy", amount, 100.0, "rebalance")])
+        cash = 2.0**-44
+        book = {"A": _position(1 - cash)}
+        result = self._trade(book, {"B": 1.0}, prices, buy=0.25)
+        self.assertEqual(result[2][0][2], cash / 1.25)
+        self.assertEqual(result[3], cash / 1.25 * 0.25)
+        # Do not apply a minimum lot size to an individual purchase.
+        result = self._trade({}, {"B": amount, "C": 0.5}, prices)
+        self.assertEqual(result[0]["B"]["weight"], amount)
+        self.assertEqual(result[0]["C"]["weight"], 0.5)
+
+    def test_roundoff_cannot_increase_a_retained_position(self) -> None:
+        """An unfilled reduction must not fund even a partial increase."""
+        frozen = math.nextafter(0.75, 0.0)
+        book = {"A": _position(frozen), "B": _position(0.25)}
+        result = self._trade(
+            book, {"B": 1.0}, {"A": _bar(volume=0), "B": _bar()}
+        )
+        self.assertEqual(result[:4], (book, {"A": 0.0}, [], 0.0))
+
+    def test_layer_does_not_log_a_roundoff_purchase(self) -> None:
+        """A blocked layer cannot pass phantom fills to the fee allocator."""
+        layer = layered.Layer(1.0, {"A": _position(1.0 - 2.0**-52)})
+        day = layered.trade_day(
+            {"one": layer},
+            {"one": ["B"]},
+            _OPEN,
+            {"A": _bar(volume=0), "B": _bar()},
+            manager.RiskManager(),
+            0.001,
+            0.002,
+            record=True,
+        )
+        self.assertEqual(day.fills, [])
+        self.assertEqual(day.cost, 0.0)
+        self.assertEqual(day.rejected_sells, 1)
+        self.assertEqual(layer.deferred, {"A": 0.0})
+        self.assertEqual(set(layer.holdings), {"A"})
+
+    def test_roundoff_budget_boundary(self) -> None:
+        """Cash exceeding the roundoff allowance remains spendable."""
+        prices = {"A": _bar(volume=0), "B": _bar()}
+        unit = math.ulp(1.0)
+        for steps in (1, 4, 8, 9, 16):
+            with self.subTest(steps=steps):
+                gap = steps * unit
+                frozen = {"A": _position(1.0 - gap)}
+                result = self._trade(frozen, {"B": 1.0}, prices)
+                if steps <= 8:
+                    self.assertEqual(result[2], [])
+                else:
+                    self.assertEqual(result[0]["B"]["weight"], gap)
+
+    def test_many_frozen_lots_are_order_independent(self) -> None:
+        """Splitting a full book into lots must not create spending room."""
+        rng = random.Random(730)
+        weights = [0.1, 0.2] + [0.7 / 300] * 300
+        for _ in range(3):
+            rng.shuffle(weights)
+            book = {str(i): _position(w) for i, w in enumerate(weights)}
+            report = self._trade(book, {"B": 1.0}, {"B": _bar()})
+            self.assertEqual(report[0], book)
+            self.assertEqual(report[2], [])
+            self.assertEqual(report[4], {"buy": 0, "sell": len(book)})
+
+    def test_real_net_sale_proceeds_are_not_rounded_away(self) -> None:
+        """A tiny net sale after fees is different from phantom room."""
+        book = {"A": _position(1.0)}
+        fee = math.nextafter(1.0, 0.0)
+        result = self._trade(
+            book, {"B": 1.0}, {"A": _bar(), "B": _bar()}, sell=fee
+        )
+        self.assertEqual(result[2][1][2], 1.0 - fee)
+        self.assertEqual(result[0]["B"]["weight"], 1.0)
 
     def test_full_switch_pays_both_fees_once(self) -> None:
         """Out of 1010 units, sell fees take 10 and buying 990 costs 10."""

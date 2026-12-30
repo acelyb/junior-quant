@@ -69,6 +69,8 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 
 无有效模型时，按[清仓算例](../../docs/code-quality.md#无模型窗口的清仓与拒单)检查成交量和实际卖出日。区分行情没有 `volume` 列与当日成交量缺失。后者会拒单，持仓仍按有效价格估值。核对 `rejected_sells`、`total_cost` 和恢复选股日期。需要逐笔退出记录时同时开启 `collect_exit_pnls=True` 和 `collect_exit_events=True`。
 
+当卖出受阻而剩余现金很小时，先核对现金与目标总仓位各自的余量。检查预算归零后成交记录、买入拒单、手续费和下次止损再投资名单。用真实微量余额和小额目标分别复查，勿按单笔金额过滤历史明细。
+
 运行 `python -m unittest tests.test_stock_open tests.test_stock_open_accounting tests.test_stock_open_missing tests.test_stock_valuation tests.test_walk_forward_liquidation` 离线复查。
 
 ## 股票收益归因
