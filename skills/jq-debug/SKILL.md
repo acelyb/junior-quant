@@ -37,4 +37,6 @@ python -m jq_framework.examples.run_demo
 
 ## 历史信号对账
 
+检查训练到成交的整条路径时，先跑[股票模型端到端验收](../../docs/code-quality.md#股票模型端到端验收)。它使用临时模型和合成行情，可以离线定位训练、预测、成交和净值之间的差异。
+
 按[历史信号对账](../../docs/signals.md#如何核对历史信号)先核对名单，再分别比较委托和开盘后持仓。差额为 `null` 时先找缺失记录。用 `python -m unittest tests.test_signal_evidence tests.test_ml_signal_audit` 验证日期匹配和权重比较。
