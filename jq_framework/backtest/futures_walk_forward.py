@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 import importlib
 import logging
 from pathlib import Path
@@ -814,154 +815,123 @@ def _per_window_summary(seg_results: list[dict]) -> list[dict]:
     return out
 
 
-def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = None,
-                          weight_method: str = "vol_parity",
-                          window: int = 60, verbose: bool = True,
-                          rebalance_days: int | None = None,
-                          attribution: bool = False,
-                          train_days: int | None = None,
-                          test_days: int | None = None,
-                          step_days: int | None = None,
-                          read_only: bool = False) -> dict:
-    """多标的时间序列组合回测主函数。返回 {nav_df, stats, attribution, diagnostics}。
+@dataclass
+class _FuturesHistory:
+    """行情来源在起点过滤前记录，只有过滤后仍有数据的品种参与交易。"""
 
-    rebalance_days: 组合再平衡频率（1=每日）。到调仓日才重算目标权重并计成本，
-                    非调仓日沿用上期已执行权重、不计成本。None → 用 config futures.rebalance_days。
-    attribution: 开启后按 factor_legs 记录各因子虚拟净值。
-        每日按因子方向和预算权重汇总各品种的结算收益，换月标记命中时
-        该品种贡献为零。虚拟净值不扣组合交易费。factor_stats 按因子名
-        返回全样本统计，缺失的三个预设项保留空字典。
-    train_days/test_days/step_days: 均省略时跑全样本。分窗时须同时提供训练期和
-        测试期，步长默认等于测试期，所有天数须为正整数。各测试段独立跑后拼接成
-        **全样本外 NAV**（每段从纯 test 起点、状态全新——含策略实例逐段重建，
-        0c 段首状态重置；train 段只作信号的历史预热，无参数拟合）。
-        per_window 按实际收益日汇总每窗，重叠收益归新窗。未分窗时返回空列表。
-    极端日诊断按结算使用的换月标记排除对应品种的观察值，
-    ann_return_ex_extreme 以实际仓位的扣费前收益计算。
-    stats 中 avg_hold_days、max_hold_days、n_runs 按独立账户分段。
-    avg_direction_days、max_direction_days、n_direction_runs 允许跨窗
-    延续同向持仓，复现原有的拼接统计。两组均只计实际结算日。
-    必需缓存缺失时抛出 StrictCacheMiss。策略或归因报错时停止回测。
-    read_only: cache-only（X0/carry/rules 命中即读、不拉网不写）。绝对基准与
-        复核用——carry 缓存过期走的是 2018 起逐日全量重拉（数小时网络），
-        复核跑基准不应触发；数据截至缓存末日（如 2026-09-23）。
-    """
-    lengths = windowing.optional_days(train_days, test_days, step_days)
-    fut = cfg.get("futures", {})
-    # 第零步契约激活：contract=None → 读 config futures.contract（缺省 X0 零回归）；
-    # 显式入参（各 CLI --contract）优先。此前该键全仓无消费者。
-    contract = resolve_contract(cfg, contract)
-    symbols = fut.get("symbols", ["RB0", "AU0"])
-    variety = [s if s.endswith("0") else f"{s}0" for s in symbols]
-    varieties = [v[:-1] for v in variety]
+    frames: dict[str, pd.DataFrame] = field(default_factory=dict)
+    roll_masks: dict[str, pd.Series | None] = field(default_factory=dict)
+    sources: dict[str, str] = field(default_factory=dict)
 
-    # S3 起点截断：尊重 config futures.start（缺省 None → 不截断，与历史行为一致）
-    start = fut.get("start")
 
-    if rebalance_days is None:
-        rebalance_days = int(fut.get("rebalance_days", 1))
-    rebalance_days = max(1, int(rebalance_days))
+def _built_history(
+    history: _FuturesHistory, var: str, read_only: bool
+) -> pd.DataFrame | None:
+    """归一化自建行情并按原始交易日期保存换月标记。"""
+    try:
+        frame = build_contract_series(var, read_only=read_only)
+    except fetcher.DataFetchError:
+        _LOGGER.warning("品种 %s 自建序列取数失败，跳过该品种", var)
+        return None
+    if frame is None or frame.empty:
+        return None
 
-    # 主连日线（8 列，含 settle）。contract: "X0"=新浪现成主连 / "built"=自建换月拼接
-    data: dict[str, pd.DataFrame] = {}
-    roll_masks: dict[str, pd.Series | None] = {}
-    # 第二步口径 fail-loud：逐品种实际口径（built / X0-fallback / X0）。
-    # build_contract_series 无合约可拼时静默回退 X0（fetcher 现已告警）——引擎侧
-    # 再按归一化后帧有无 adj_close 判定并汇总，fallback 品种=信号/收益退回含换月
-    # 跳空的原始口径（且无换月掩码剔除），必须可见。
-    contract_source: dict[str, str] = {}
+    frame = normalize_built_frame(frame)
+    history.sources[var] = "built" if "adj_close" in frame else "X0-fallback"
+    if "is_roll" in frame:
+        if "date" not in frame:
+            frame["date"] = pd.to_datetime(frame.index)
+        history.roll_masks[var] = pd.Series(
+            frame["is_roll"].fillna(False).astype(bool).to_numpy(),
+            index=pd.to_datetime(frame["date"]),
+        )
+    return frame
+
+
+def _x0_history(
+    history: _FuturesHistory, var: str, read_only: bool
+) -> pd.DataFrame | None:
+    """读取 X0。只允许辅助换月标记缺少缓存，主行情的严格缺失向上传递。"""
+    history.sources[var] = "X0"
+    try:
+        frame = get_futures_main_continuous(
+            var, contract="X0", read_only=read_only
+        )
+    except fetcher.DataFetchError:
+        _LOGGER.warning("品种 %s 主连取数失败，跳过该品种", var)
+        return None
+    if frame is None or frame.empty:
+        return None
+
+    # 两个来源的交易日可能不同，不能按行号对齐。
+    try:
+        auxiliary = build_contract_series(var, read_only=True)
+    except (snapshot.StrictCacheMiss, fetcher.DataFetchError):
+        _LOGGER.warning("品种 %s 缺少辅助换月数据，X0 收益不剔除换月日", var)
+        history.roll_masks[var] = None
+        return frame
+    if auxiliary is not None and not auxiliary.empty and "is_roll" in auxiliary:
+        dates = pd.to_datetime(auxiliary["date"])
+        rolls = set(dates[auxiliary["is_roll"].fillna(False)])
+        x0_dates = pd.to_datetime(frame["date"])
+        history.roll_masks[var] = pd.Series(
+            x0_dates.isin(rolls).to_numpy(), index=x0_dates
+        )
+    return frame
+
+
+def _load_history(
+    varieties: list[str],
+    contract: str,
+    start: str | pd.Timestamp | None,
+    read_only: bool,
+) -> _FuturesHistory:
+    """先识别实际行情来源，再按配置起点筛选参与回测的品种。"""
+    history = _FuturesHistory()
+    load = _built_history if contract == "built" else _x0_history
     for var in varieties:
-        if contract == "built":
-            try:
-                df = build_contract_series(var, read_only=read_only)
-            except fetcher.DataFetchError:
-                _LOGGER.warning("品种 %s 自建序列取数失败，跳过该品种", var)
-                df = None
-            # 自建帧（adj_close/adj_return/main_contract/is_roll）归一化为引擎兼容 8 列：
-            #   close = adj_close（前复权价），settle = 按 adj_return 累计的价水平（TSMOM
-            #   用 settle 定方向，须隔跳空连续），volume＝hold 代理（engine 只用 close/settle）
-            # 归一化抽为 fetcher_futures.normalize_built_frame（第零步：信号侧 daily_runner
-            # 与回测同口径、同一函数）。注：部分新品种（AG/MA/M/Y/P/CF/SC）自建换月无
-            # 数据、build 兜底返新浪 X0 原始 8 列帧（无 adj_close）——normalize 原样返回，
-            # 两 schema 都兼容。
-            if df is not None and not df.empty:
-                df = normalize_built_frame(df)
-                # 归一化后帧无 adj_close = build 兜底返回的 X0 原始帧（真 built 必有）
-                contract_source[var] = (
-                    "built" if "adj_close" in df.columns else "X0-fallback")
-                # 换月日伪 PnL 剔除：保留 is_roll 并构造 roi 同日期的布尔掩码，
-                # 供 _run_date_loop 在换月日把该品种归因收益置 0（不动信号方向）
-                if "is_roll" in df.columns:
-                    if "date" not in df.columns:
-                        df["date"] = pd.to_datetime(df.index)
-                    roll_masks[var] = pd.Series(
-                        df["is_roll"].fillna(False).astype(bool).to_numpy(),
-                        index=pd.to_datetime(df["date"]))
-        else:
-            try:
-                df = get_futures_main_continuous(var, contract="X0",
-                                                 read_only=read_only)
-            except fetcher.DataFetchError:
-                _LOGGER.warning("品种 %s 主连取数失败，跳过该品种", var)
-                df = None
-            contract_source[var] = "X0"
-            # 原始连续行情缺少换月标记，按交易日对齐自建序列的标记作为近似。
-            if df is not None and not df.empty:
-                try:
-                    b = build_contract_series(var, read_only=True)
-                    if b is not None and not b.empty and "is_roll" in b.columns:
-                        bd = pd.to_datetime(b["date"])
-                        roll_dates = set(bd[b["is_roll"].fillna(False)])
-                        xd = pd.to_datetime(df["date"])
-                        roll_masks[var] = pd.Series(
-                            xd.isin(roll_dates).to_numpy(), index=xd)
-                except (snapshot.StrictCacheMiss, fetcher.DataFetchError):
-                    _LOGGER.warning(
-                        "品种 %s 缺少辅助换月数据，X0 收益不剔除换月日", var
-                    )
-                    roll_masks[var] = None
-        if df is not None and not df.empty:
-            # S3：按 futures.start 截断起点（老品种早于 start 的历史进早窗会放大权重）
-            if start is not None:
-                st = pd.Timestamp(start)
-                df = df[pd.to_datetime(df["date"]) >= st]
-            if not df.empty:
-                data[var] = df
-    if not data:
+        frame = load(history, var, read_only)
+        if frame is None:
+            continue
+        if start is not None:
+            frame = frame[pd.to_datetime(frame["date"]) >= pd.Timestamp(start)]
+        if not frame.empty:
+            history.frames[var] = frame
+    if not history.frames:
         raise RuntimeError(
             "无可用期货数据（品种主连拉取失败）。修复：运行 "
             "python scripts/prewarm_cache.py --futures 预热期货缓存；"
-            f"并核对 config futures.symbols 品种代码是否有效（当前: {','.join(varieties)}）")
+            "并核对 config futures.symbols 品种代码是否有效"
+            f"（当前: {','.join(varieties)}）"
+        )
 
-    # 第二步口径 fail-loud 汇总：built 模式下兜底品种逐一点名（fetcher 侧已单品种
-    # 告警，此处保证回测日志/结果里也能看到全量清单）。
-    if contract == "built":
-        fallback = [v for v, s in contract_source.items() if s == "X0-fallback"]
-        if fallback:
-            print(f"[WARN] futures.contract=built 但 {len(fallback)} 个品种自建换月"
-                  f"无数据、已回退 X0 原始主连（含换月跳空、无换月掩码剔除）: "
-                  f"{','.join(fallback)}", flush=True)
+    fallback = [
+        var
+        for var, source in history.sources.items()
+        if source == "X0-fallback"
+    ]
+    if fallback:
+        print(
+            f"[WARN] futures.contract=built 但 {len(fallback)} 个品种自建换月"
+            "无数据、已回退 X0 原始主连（含换月跳空、无换月掩码剔除）: "
+            f"{','.join(fallback)}",
+            flush=True,
+        )
+    return history
 
-    strat_cfg = cfg["strategies"][strat_name]
-    strat, class_name = build_strategy(strat_cfg)
-    need_carry = _need_carry(class_name)
 
-    carry_map: dict[str, pd.DataFrame] = {}
-    if need_carry:
-        for var in varieties:
-            if var not in data:
-                continue
-            # 无来源品种由取数层显式返回空表，不能把请求失败当作无来源。
-            carry_map[var] = get_roll_yield_series(var, read_only=read_only)
-
+def _margin_ratios(
+    varieties: Iterable[str], futures: dict, read_only: bool
+) -> dict[str, float]:
+    """将规则百分数换成小数，仅缺少有效规则的品种使用配置默认值。"""
     try:
         rules = get_futures_rules(read_only=read_only)
     except (snapshot.StrictCacheMiss, fetcher.DataFetchError):
         rules = {}
-    default_margin = float(fut.get("margin", 0.1))
-    margin_ratios: dict[str, float] = {}
-    missing_rules = []
-    for var in data:
+    default_margin = float(futures.get("margin", 0.1))
+    ratios: dict[str, float] = {}
+    missing = []
+    for var in varieties:
         ratio = rules.get(var, {}).get("margin_ratio")
         valid_ratio = (
             isinstance(ratio, (float, int, np.floating, np.integer))
@@ -970,94 +940,132 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
             and ratio > 0
         )
         if valid_ratio:
-            margin_ratios[var] = ratio / 100.0
+            ratios[var] = ratio / 100.0
         else:
-            missing_rules.append(var)
-            margin_ratios[var] = default_margin
-    if missing_rules:
+            missing.append(var)
+            ratios[var] = default_margin
+    if missing:
         _LOGGER.warning(
             "品种 %s 缺少可用交易规则，使用默认保证金比例 %s",
-            ",".join(missing_rules),
+            ",".join(missing),
             default_margin,
         )
+    return ratios
 
-    risk_cfg = cfg.get("futures", {}).get("risk", {}) or {}
 
-    cost_cfg = cfg.get("futures", {}).get("cost", {}) or {}
-    commission = float(cost_cfg.get("commission", 0.0))
-    slippage = float(cost_cfg.get("slippage", 0.0))
-
-    # 对齐公共交易日轴（各品种日期并集，升序）
-    # 取数完成时已排除空品种池，首个品种提供初始日期轴。
+def _trading_dates(frames: Iterable[pd.DataFrame]) -> list[pd.Timestamp]:
+    """按升序合并所有品种的交易日，保留只有部分品种交易的日期。"""
     calendars = (
-        pd.Series(pd.to_datetime(frame["date"]).unique())
-        for frame in data.values()
+        pd.Series(pd.to_datetime(frame["date"]).unique()) for frame in frames
     )
-    all_dates = next(calendars)
+    dates = next(calendars)
     for calendar in calendars:
-        all_dates = pd.concat([all_dates, calendar]).drop_duplicates()
-    dates = sorted(all_dates.tolist())
+        dates = pd.concat([dates, calendar]).drop_duplicates()
+    return sorted(dates.tolist())
 
-    roi = {var: _roi_series(data[var]) for var in data}
-    vol = {var: _realized_vol(roi[var], window) for var in data}
-    n_vars = len(data)
 
-    # 逐日滚动回测主体：默认一段（全轴）/ 显式分窗（各 test 段独立 + 拼接）
-    seg_results = []
-    if lengths is not None:
-        windows = _segment_dates(dates, *lengths)
-        if not windows:
-            raise RuntimeError(
-                f"分窗切片为空：train={train_days} test={test_days} 超过数据长度 {len(dates)}")
-        step = lengths[2]
-        for index, (_, test_dates) in enumerate(windows):
-            # 首日只作基点。旧窗可结算到新窗基点，之后的收益由新窗计算。
-            if index + 1 < len(windows) and step + 1 < len(test_dates):
-                test_dates = test_dates[: step + 1]
-            # 0c 段首状态重置：逐段重建策略实例。有状态策略（TimeStopWrapper 等：
-            # 入场天数/方向记忆）不跨段泄漏；无状态策略重建后输出逐字一致——零回归
-            # （此前的实例共享与 docstring"每段状态全新"的承诺不符，属文档级 bug）。
-            strat, _ = build_strategy(strat_cfg)
-            seg = _run_date_loop(data, roi, vol, test_dates, strat, class_name,
-                                 need_carry, carry_map, margin_ratios, risk_cfg,
-                                 commission, slippage, weight_method,
-                                 rebalance_days, attribution, n_vars, roll_masks)
-            seg_results.append(seg)
-        merged = _splice_nav(seg_results)
-    else:
-        seg = _run_date_loop(data, roi, vol, dates, strat, class_name,
-                             need_carry, carry_map, margin_ratios, risk_cfg,
-                             commission, slippage, weight_method,
-                             rebalance_days, attribution, n_vars, roll_masks)
-        merged = seg
+def _test_windows(
+    dates: list[pd.Timestamp], lengths: tuple[int, int, int]
+) -> Iterable[list[pd.Timestamp]]:
+    """相邻测试窗可以共用价格基点，同一笔收益只结算一次。"""
+    train, test, step = lengths
+    windows = _segment_dates(dates, train, test, step)
+    if not windows:
+        raise RuntimeError(
+            f"分窗切片为空：train={train} test={test} 超过数据长度 {len(dates)}"
+        )
+    for index, (_, test_dates) in enumerate(windows):
+        # 旧窗最多结算到新窗的基点日。末窗没有后继，保留全部日期。
+        if index + 1 < len(windows) and step + 1 < len(test_dates):
+            test_dates = test_dates[: step + 1]
+        yield test_dates
 
-    nav_series = merged["nav_series"]
-    bench_series = merged["bench_series"]
-    contributions = merged["attribution"]
-    weights_log = merged["weights_log"]
-    turnover_series = merged["turnover_series"]
-    cost_series = merged["cost_series"]
-    margin_series = merged["margin_series"]
-    factor_attr_log = merged["factor_attr_log"]
 
-    # 分窗模式：暴露每测试段逐因子归因（供治理管线算窗口稳定性）
-    # + 段级摘要（起止/天数/策略与基准段内终值，第一步绝对绩效基准用）
-    per_window = _per_window_summary(seg_results)
-
-    nav_df = pd.DataFrame(nav_series)
-    if nav_df.empty:
-        return {"nav_df": nav_df, "stats": {}, "attribution": {}, "weights_log": {}}
-
-    # 绩效（复用 walk_forward._stats；基准 = 无方向全多等权）
-    stats = _stats(nav_df, bench_series, verbose)
-
-    # 中短线 Phase 0a：极端日标注与敏感性。**追加键**，不改共享 _stats
-    # （A股零回归）；口径见 _extreme_day_stats docstring。
-    stats.update(_extreme_day_stats(merged, roi, roll_masks=roll_masks))
-    stats.update(_portfolio_holds(weights_log, seg_results))
+def _factor_statistics(
+    log: list[dict], benchmark: list[dict], verbose: bool
+) -> dict[str, dict]:
+    """按因子名统计拼接净值，兼容缺少预设因子和额外自定义因子。"""
+    frame = pd.DataFrame(log)
+    stats: dict[str, dict] = {"tsmom": {}, "carry": {}, "reversal": {}}
+    for name in frame.columns:
+        if name in ("date", "nav"):
+            continue
+        if not np.isfinite(frame[name]).all():
+            raise ValueError(f"归因序列 {name} 含缺失或非有限净值")
+        series = frame[["date", name]].rename(columns={name: "nav"})
+        stats[name] = _stats(series, benchmark, False)
     if verbose:
-        print(f"  极端日: {stats['extreme_days']} 天 / {stats['extreme_day_ratio']:.1%}"
-              f"  剔除后扣费前年化 {stats['ann_return_ex_extreme']:+.2%}")
+        print("\n" + "=" * 50)
+        print(
+            "  逐因子归因（TSMOM-only / Carry-only / Reversal-only，"
+            "相对无方向全多基准）"
+        )
+        print("=" * 50)
+        for name in ("TSMOM", "Carry", "Reversal"):
+            row = stats[name.lower()]
+            print(
+                f"  {name:<6} 年化={row.get('ann_return', '-'):>10}  "
+                f"夏普={row.get('sharpe', '-'):>8}  "
+                f"累计={row.get('total_return', '-'):>10}"
+                f"  超额/年={row.get('excess_annual', '-'):>10}"
+            )
+    return stats
+
+
+def _contribution_statistics(
+    varieties: Iterable[str],
+    contributions: dict[str, list[float]],
+    verbose: bool,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """汇总逐品种的算术贡献和年化波动，按输入品种顺序展示。"""
+    totals: dict[str, float] = {}
+    volatility: dict[str, float] = {}
+    for var in varieties:
+        values: np.ndarray = np.asarray(contributions[var], dtype=float)
+        totals[var] = float(np.nansum(values))
+        volatility[var] = (
+            float(np.nanstd(values)) * np.sqrt(252) if len(values) > 1 else 0.0
+        )
+    if verbose:
+        print("\n" + "=" * 50)
+        print("  逐品种贡献归因")
+        print("=" * 50)
+        print(f"  {'品种':<6}{'阶段贡献':>12}{'年化波动':>12}")
+        for var in totals:
+            print(f"  {var:<6}{totals[var]:>12.2%}{volatility[var]:>12.2%}")
+    return totals, volatility
+
+
+def _portfolio_result(
+    merged: dict,
+    segments: list[dict],
+    history: _FuturesHistory,
+    roi: dict[str, pd.Series],
+    attribution: bool,
+    verbose: bool,
+) -> dict:
+    """以拼接后的净值计算全期指标，另从原始窗口读取局部统计。"""
+    per_window = _per_window_summary(segments)
+    nav = pd.DataFrame(merged["nav_series"])
+    if nav.empty:
+        return {
+            "nav_df": nav,
+            "stats": {},
+            "attribution": {},
+            "weights_log": {},
+        }
+
+    benchmark = merged["bench_series"]
+    weights = merged["weights_log"]
+    stats = _stats(nav, benchmark, verbose)
+    stats.update(_extreme_day_stats(merged, roi, roll_masks=history.roll_masks))
+    stats.update(_portfolio_holds(weights, segments))
+    if verbose:
+        print(
+            f"  极端日: {stats['extreme_days']} 天 / "
+            f"{stats['extreme_day_ratio']:.1%}"
+            f"  剔除后扣费前年化 {stats['ann_return_ex_extreme']:+.2%}"
+        )
         print(
             f"  窗内持仓平均 {stats['avg_hold_days']:.1f} 天，"
             f"最长 {stats['max_hold_days']} 天，共 {stats['n_runs']} 段"
@@ -1068,52 +1076,147 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
             f"共 {stats['n_direction_runs']} 段"
         )
 
-    # 归因
-    attr_ret: dict[str, float] = {}
-    attr_vol: dict[str, float] = {}
-    for var in data:
-        arr: np.ndarray = np.asarray(contributions[var], dtype=float)
-        attr_ret[var] = float(np.nansum(arr))
-        attr_vol[var] = float(np.nanstd(arr)) * np.sqrt(252) if len(arr) > 1 else 0.0
+    totals, volatility = _contribution_statistics(
+        history.frames, merged["attribution"], verbose
+    )
+    factor_stats = None
+    factor_log = merged["factor_attr_log"]
+    if attribution and factor_log:
+        factor_stats = _factor_statistics(factor_log, benchmark, verbose)
+    return {
+        "nav_df": nav,
+        "stats": stats,
+        "attribution": totals,
+        "attr_vol": volatility,
+        "weights_log": weights,
+        "turnover_series": pd.DataFrame(merged["turnover_series"]),
+        "cost_series": pd.DataFrame(merged["cost_series"]),
+        "margin_series": pd.DataFrame(merged["margin_series"]),
+        "factor_stats": factor_stats,
+        "per_window": per_window,
+        "contract_source": history.sources,
+    }
 
-    if verbose:
-        print("\n" + "=" * 50)
-        print("  逐品种贡献归因")
-        print("=" * 50)
-        print(f"  {'品种':<6}{'阶段贡献':>12}{'年化波动':>12}")
-        for var in data:
-            print(f"  {var:<6}{attr_ret[var]:>12.2%}{attr_vol[var]:>12.2%}")
 
-    # 所有因子共用全样本统计，健康卡也直接读取这里的结果。
-    factor_stats: dict[str, dict] | None = None
-    if attribution and factor_attr_log:
-        f_df = pd.DataFrame(factor_attr_log)
-        # 保留历史返回键，并覆盖策略声明的其他因子。
-        factor_stats = {"tsmom": {}, "carry": {}, "reversal": {}}
-        for name in f_df.columns:
-            if name in ("date", "nav"):
-                continue
-            if not np.isfinite(f_df[name]).all():
-                raise ValueError(f"归因序列 {name} 含缺失或非有限净值")
-            series = f_df[["date", name]].rename(columns={name: "nav"})
-            factor_stats[name] = _stats(series, bench_series, False)
-        if verbose:
-            print("\n" + "=" * 50)
-            print("  逐因子归因（TSMOM-only / Carry-only / Reversal-only，相对无方向全多基准）")
-            print("=" * 50)
-            for name in ("TSMOM", "Carry", "Reversal"):
-                s = factor_stats[name.lower()]
-                print(f"  {name:<6} 年化={s.get('ann_return','-'):>10}  "
-                      f"夏普={s.get('sharpe','-'):>8}  累计={s.get('total_return','-'):>10}"
-                      f"  超额/年={s.get('excess_annual','-'):>10}")
+def run_futures_portfolio(
+    cfg: dict,
+    strat_name: str,
+    contract: str | None = None,
+    weight_method: str = "vol_parity",
+    window: int = 60,
+    verbose: bool = True,
+    rebalance_days: int | None = None,
+    attribution: bool = False,
+    train_days: int | None = None,
+    test_days: int | None = None,
+    step_days: int | None = None,
+    read_only: bool = False,
+) -> dict:
+    """运行多品种期货组合回测，用同一套结算逻辑处理全样本和独立测试窗。
 
-    return {"nav_df": nav_df, "stats": stats, "attribution": attr_ret,
-            "attr_vol": attr_vol, "weights_log": weights_log,
-            "turnover_series": pd.DataFrame(turnover_series),
-            "cost_series": pd.DataFrame(cost_series),
-            "margin_series": pd.DataFrame(margin_series),
-            "factor_stats": factor_stats, "per_window": per_window,
-            "contract_source": contract_source}
+    Args:
+        cfg: 含 futures 和 strategies 的配置。
+        strat_name: 在 strategies 中注册的策略名。
+        contract: 显式行情来源，优先于 futures.contract，缺省为 X0。
+        weight_method: 等权或波动率平价系列的权重分配方法。
+        window: 估算品种波动率的交易日数。
+        verbose: 打印绩效和归因摘要。关闭后仍报告取数降级。
+        rebalance_days: 调仓间隔，缺省读 futures.rebalance_days，最少一天。
+            非调仓日沿用执行权重，不收交易费。
+        attribution: 是否为 factor_legs 计算不扣交易费的虚拟净值。
+            每日汇总各品种的方向、预算与收益，换月品种当天贡献为零。
+        train_days: 分窗预热天数，须与 test_days 一起提供。只预热，不拟合。
+        test_days: 每窗测试天数，首日只作价格基点。
+        step_days: 窗口步长，缺省等于测试天数。三项均省略时跑全样本。
+            分窗时各项天数须为正整数。重叠收益由新窗结算。
+        read_only: 只读行情、展期和规则缓存，数据截至缓存末日。
+            复核时开启，避免刷新过期的展期缓存。
+
+    Returns:
+        逐日净值、执行权重、费用、换手、保证金、行情来源和统计结果。
+        per_window 保留独立窗口的局部净值，全样本模式下为空列表。
+        stats 按独立窗口统计持仓天数，另按拼接序列统计同向天数。
+        ann_return_ex_extreme 使用实际持仓的扣费前收益，换月品种
+        当日不参与极端日判定。
+        factor_stats 按因子名保存全期统计，缺少的预设因子保留空字典。
+        未开启因子归因时 factor_stats 为 None，逐品种贡献仍会计算。
+        无结算日时仅返回空的 nav_df、stats、attribution 和 weights_log。
+
+    Raises:
+        ValueError: 分窗参数、行情日期或因子净值无效。
+        RuntimeError: 无可用品种或无法组成完整窗口。
+        snapshot.StrictCacheMiss: 必需的行情或展期缓存缺失。
+    """
+    lengths = windowing.optional_days(train_days, test_days, step_days)
+    futures = cfg.get("futures", {})
+    contract = resolve_contract(cfg, contract)
+    symbols = futures.get("symbols", ["RB0", "AU0"])
+    continuous = [
+        symbol if symbol.endswith("0") else f"{symbol}0" for symbol in symbols
+    ]
+    varieties = [symbol[:-1] for symbol in continuous]
+    if rebalance_days is None:
+        rebalance_days = int(futures.get("rebalance_days", 1))
+    interval = max(1, int(rebalance_days))
+
+    history = _load_history(
+        varieties, contract, futures.get("start"), read_only
+    )
+    data = history.frames
+    strategy_cfg = cfg["strategies"][strat_name]
+    strategy, class_name = build_strategy(strategy_cfg)
+    need_carry = _need_carry(class_name)
+    carry_map = {}
+    if need_carry:
+        carry_map = {
+            var: get_roll_yield_series(var, read_only=read_only)
+            for var in varieties
+            if var in data
+        }
+
+    margins = _margin_ratios(data, futures, read_only)
+    risk = futures.get("risk") or {}
+    cost = futures.get("cost") or {}
+    commission = float(cost.get("commission", 0.0))
+    slippage = float(cost.get("slippage", 0.0))
+    dates = _trading_dates(data.values())
+    roi = {var: _roi_series(frame) for var, frame in data.items()}
+    vol = {var: _realized_vol(series, window) for var, series in roi.items()}
+
+    def run_window(instance: StrategyBase, days: list[pd.Timestamp]) -> dict:
+        """复用只读行情和配置，每次调用独立创建风控与账本。"""
+        return _run_date_loop(
+            data,
+            roi,
+            vol,
+            days,
+            instance,
+            class_name,
+            need_carry,
+            carry_map,
+            margins,
+            risk,
+            commission,
+            slippage,
+            weight_method,
+            interval,
+            attribution,
+            len(data),
+            history.roll_masks,
+        )
+
+    segments = []
+    if lengths is None:
+        merged = run_window(strategy, dates)
+    else:
+        for days in _test_windows(dates, lengths):
+            # 策略可能记录入场日期或持有天数，不能跨窗复用实例。
+            instance, _ = build_strategy(strategy_cfg)
+            segments.append(run_window(instance, days))
+        merged = _splice_nav(segments)
+    return _portfolio_result(
+        merged, segments, history, roi, attribution, verbose
+    )
 
 
 def output_paths(out_dir: Path, strategy: str) -> dict[str, Path]:
