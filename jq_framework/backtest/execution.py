@@ -242,6 +242,16 @@ def revalue_stock_book(
     return marked
 
 
+def _remaining_weight(limit: float, held: float) -> float:
+    """Exclude cancellation noise only when subtracting occupied weight."""
+    # Revaluation and fee normalization can leave several rounding units
+    # of apparent room. A fill of that size can seed later reinvestment.
+    remaining = limit - held
+    if held > 0.0 and remaining <= 8 * math.ulp(limit):
+        return 0.0
+    return remaining
+
+
 class _OpenAuction:
     """Keep the mutable ledger and quote cache local to a single open."""
 
@@ -336,8 +346,8 @@ class _OpenAuction:
         net_proceeds: float,
     ) -> tuple[float, dict[str, float]]:
         """Return the spending cap and relative demand before quote checks."""
-        held = sum(p["weight"] for p in self.positions.values())
-        cash = max(0.0, 1.0 - held - sell_cost)
+        held = math.fsum(p["weight"] for p in self.positions.values())
+        cash = max(0.0, _remaining_weight(1.0, held) - sell_cost)
         if target is None:
             budget = min(cash, net_proceeds) / (1.0 + buy_fee)
             return budget, {
@@ -347,7 +357,7 @@ class _OpenAuction:
             }
 
         # Frozen positions consume both cash and target exposure.
-        room = max(0.0, sum(target.values()) - held)
+        room = _remaining_weight(math.fsum(target.values()), held)
         budget = min(cash / (1.0 + buy_fee), room)
         increases = {}
         for symbol, weight in target.items():
