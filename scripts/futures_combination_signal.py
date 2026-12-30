@@ -23,26 +23,35 @@ daily_portfolio.py 可执行清单，期货线补这一等价物）。与回测�
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-
-import argparse
-
 import numpy as np
 import pandas as pd
-import yaml
 
-from jq_framework.signals.daily_runner import run_daily, _carry_coverage_line
-from jq_framework.backtest.futures_walk_forward import effective_bets, sector_shares
-from jq_framework.data.fetchers.fetcher_futures import (
-    build_contract_series, get_futures_main_continuous, get_futures_rules,
-    normalize_built_frame, resolve_contract,
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from jq_framework.backtest.futures_walk_forward import (
+    effective_bets,
+    sector_shares,
 )
+from jq_framework.data.fetchers.fetcher import DataFetchError
+from jq_framework.data.fetchers.fetcher_futures import (
+    build_contract_series,
+    get_futures_main_continuous,
+    get_futures_rules,
+    normalize_built_frame,
+    resolve_contract,
+)
+from jq_framework.data.fetchers.snapshot import StrictCacheMiss
+from jq_framework.portfolio.futures_sizing import pos_size
 from jq_framework.risk.futures_risk import FuturesRiskManager
-from jq_framework.portfolio.futures_sizing import pos_size, margin_used
+from jq_framework.signals.daily_runner import (
+    _carry_coverage_line,
+    format_sizing_quote,
+    run_daily,
+)
 
 
 def _concentration_lines(w_scaled: dict[str, float]) -> list[str]:
@@ -87,24 +96,15 @@ def _load_daily(var: str, contract: str) -> pd.DataFrame | None:
     return get_futures_main_continuous(var, contract="X0", read_only=True)
 
 
-def _factor_weights(records: list[dict], strat_name: str) -> dict[str, float]:
-    """从 run_daily 记录取期货各品种的因子/方向 → 带符号权重 w_i。
-
-    run_daily 记录带 factor（TSMOM+Carry 合成方向分，∈[-1,1] 连续），
-    以 sign(factor) 定向、|factor| 作该品种目标仓位（target_pos 语义）。
-    逐品种 → 组合前权重（未做风控缩放）。
-    """
-    w: dict[str, float] = {}
-    for r in records:
-        # 记录 market = 策略 type（"cta" 表示期货线），strategy 名对齐组合策略
-        if not _is_futures_rec(r) or r["direction"] not in ("long", "short"):
-            continue
-        # 仅处理目标策略对应的信号。
-        if r["strategy"] != strat_name:
-            continue
-        var = _futures_variety(r["symbol"])
-        w[var] = {"long": 1.0, "short": -1.0}[r["direction"]] * float(r["target_pos"])
-    return w
+def _active_records(records: list[dict], strategy: str) -> dict[str, dict]:
+    """同一品种的方向与换算价必须来自同一条策略记录。"""
+    return {
+        _futures_variety(r["symbol"]): r
+        for r in records
+        if _is_futures_rec(r)
+        and r["strategy"] == strategy
+        and r["direction"] in ("long", "short")
+    }
 
 
 def _is_futures_rec(r: dict) -> bool:
@@ -150,7 +150,8 @@ def make_weights(dirs: dict[str, float], vols: dict[str, float],
     return {k: (budget / n) * (1 if dirs[k] > 0 else -1) for k in active}
 
 
-def main():
+def main() -> None:
+    """按组合风控后的目标权重生成整手清单。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=None)
     parser.add_argument("--strategy", default="tsmom_cta")
@@ -170,7 +171,11 @@ def main():
     # 1) 方向（run_daily 已做 carry 注入 + 因子合成；单次调用，记录同时供
     #    方向提取与下方 carry 覆盖/口径汇总——与信号报告同源）
     records = run_daily(cfg)
-    dirs = _factor_weights(records, args.strategy)
+    active = _active_records(records, args.strategy)
+    dirs = {
+        var: (1 if r["direction"] == "long" else -1) * float(r["target_pos"])
+        for var, r in active.items()
+    }
     if not dirs:
         print("今日无可操作期货方向（全部观望/平仓）")
         return
@@ -178,7 +183,11 @@ def main():
     # 2) 波动率平价权重（预算 = futures.risk.max_leverage 或 1.0）
     risk_cfg = fut.get("risk", {}) or {}
     budget = float(risk_cfg.get("max_leverage", 1.0) or 1.0)
-    vols = _realized_vols(cfg, window=args.window)
+    vols = (
+        _realized_vols(cfg, window=args.window)
+        if args.weight_method == "vol_parity"
+        else {}
+    )
     weights = make_weights(dirs, vols, budget, args.weight_method)
 
     # 3) 风控（与回测同一 FuturesRiskManager，含保证金预算）
@@ -196,15 +205,30 @@ def main():
         mult[var] = r.get("multiplier")
     w_scaled, margin_total = risk.apply(weights, margin_ratios, nav_t=None)
 
-    # 4) 头寸换算（开几手/名义/保证金）——口径与方向/权重同源（config futures.contract）
+    # 4) built 的复权日线只供策略和波动率使用，换算沿用日报原始报价。
     contract = resolve_contract(cfg)
-    prices = {}
+    prices: dict[str, float] = {}
     for var in weights:
+        if contract == "built":
+            record = active[var]
+            if "sizing_error" not in record and "sizing_price" in record:
+                prices[var] = record["sizing_price"]
+            continue
         try:
             df = _load_daily(var, contract)
-            prices[var] = float(df["close"].iloc[-1]) if df is not None and not df.empty else None
-        except Exception:
-            prices[var] = None
+            if df is not None and not df.empty:
+                price = float(df["close"].iloc[-1])
+                if np.isfinite(price) and price > 0:
+                    prices[var] = price
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            OSError,
+            DataFetchError,
+            StrictCacheMiss,
+        ):
+            continue
     default_mult = fut.get("default_multiplier")
     positions = pos_size(w_scaled, nav, prices, mult, margin_ratios,
                          cap_util=0.0, default_multiplier=default_mult)
@@ -224,21 +248,38 @@ def main():
     if fallback:
         print(f"  ⚠️ {len(fallback)} 个品种自建换月无数据、已退回 X0 口径（含换月跳空）: "
               f"{','.join(fallback)}")
-    print(f"  账户净值: {nav:,.0f}   保证金预算占用: {margin_total:.1%}")
+    print(f"  账户净值: {nav:,.0f}   目标保证金占用: {margin_total:.1%}")
     print(f"  {'品种':<6}{'方向':<6}{'目标仓位':>9}{'开仓手数':>9}{'名义':>14}{'保证金':>12}")
     for var, w in w_scaled.items() if w_scaled else []:
         p = positions.get(var, {})
         direction = "多" if w > 0 else ("空" if w < 0 else "平")
         if w == 0:
             continue
+        record = active[var]
+        if not p:
+            reason = format_sizing_quote(record)
+            if "sizing_error" not in record:
+                reason = "无法换算手数，请检查价格与合约乘数"
+            print(f"  {var:<6}{direction:<6}{w:>+9.2%}  {reason}")
+            continue
         print(f"  {var:<6}{direction:<6}{w:>+9.2%}{p.get('lots',0):>9}{p.get('notional',0):>14,.0f}"
               f"{p.get('margin',0):>12,.0f}")
+        if quote := format_sizing_quote(record):
+            price = record["price"]
+            signal = f"{price:.2f}" if price is not None else "-"
+            print(f"    {record['latest_date']}  信号价 {signal}  {quote}")
+    if any(w and var not in positions for var, w in w_scaled.items()):
+        print("  清单不完整，无法汇总整手保证金")
+    elif nav > 0:
+        used = sum(p["margin"] for p in positions.values())
+        print(f"  整手保证金: {used:,.2f}  占净值 {used / nav:.2%}")
     # 自有余量：保证金预算 - 当前占用（若预算未设则显示无需约束）
     cap = rm_cfg.get("capital_utilization")
     if cap:
-        used_now = margin_used(w_scaled, margin_ratios)
-        print(f"\n  保证金占用: {used_now:.2%} / 预算 {cap:.0%}   "
-              f"自余: {max(cap - used_now, 0.0):.2%}")
+        print(
+            f"  保证金预算 {cap:.2%}  "
+            f"按目标权重计算的余量 {max(cap - margin_total, 0.0):.2%}"
+        )
     # 板块集中度软形态（第六步）：只提示不强制
     for line in _concentration_lines(w_scaled):
         print(line)

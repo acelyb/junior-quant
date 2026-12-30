@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import math
 from datetime import datetime
 from pathlib import Path
 
@@ -75,10 +76,42 @@ def _is_strategy_allowed(data_market: str, strat_name: str, ds: dict) -> bool:
     return True
 
 
+def _sizing_quote(raw: pd.DataFrame) -> dict:
+    """保留信号当日的原始报价。只有 X0 兜底允许缺少主力代码。"""
+    last = raw.iloc[-1]
+    built = "adj_close" in raw
+    code = last.get("main_contract")
+    quote = {"contract": "built" if built else "X0-fallback"}
+    if built:
+        if not isinstance(code, str) or not code.strip():
+            return {**quote, "sizing_error": "缺少主力合约代码"}
+        quote["main_contract"] = code.strip()
+    try:
+        price = float(last.get("close"))
+    except (TypeError, ValueError):
+        price = math.nan
+    if not math.isfinite(price) or price <= 0:
+        return {**quote, "sizing_error": "原始收盘价无效"}
+    return {**quote, "sizing_price": price}
+
+
+def format_sizing_quote(record: dict) -> str:
+    """为日报和组合清单生成同一条报价说明，兼容无报价的旧记录。"""
+    if "sizing_price" not in record and "sizing_error" not in record:
+        return ""
+    code = record.get("main_contract") or record.get("contract", "")
+    if "sizing_price" in record:
+        code = f"{code} 换算价 {record['sizing_price']:.2f}"
+    if "sizing_error" in record:
+        return f"{code} 无法换算手数（{record['sizing_error']}）"
+    return code
+
+
 def run_daily(cfg: dict) -> list[dict]:
-    """
-    遍历所有标的，对每个标的应用对应策略，收集信号。
-    返回信号记录列表。
+    """按策略和标的生成信号，期货另附头寸换算结果。
+
+    built 模式保留策略的 price，另用 sizing_price 换算整手。
+    报价不完整时保留方向并返回 sizing_error，省略头寸字段。
     """
     records = []
 
@@ -105,15 +138,18 @@ def run_daily(cfg: dict) -> list[dict]:
 
         for sym in symbols:
             try:
+                quote = {}
                 if data_market == "futures" and contract == "built":
                     # built 口径：自建换月帧归一化（与 futures_walk_forward 同函数）。
                     # read_only 走缓存（built 逐合约缓存由 pipeline fetch stage 预热），
                     # 未命中合约才补拉——避免每日信号触发全品种逐月枚举批量拉取。
-                    df = normalize_built_frame(
-                        build_contract_series(_futures_variety(sym), read_only=True))
-                    # 无 adj_close = build 兜底返回的 X0 原始帧（真 built 必有）
-                    contract_sources[sym] = (
-                        "built" if "adj_close" in df.columns else "X0-fallback")
+                    raw = build_contract_series(
+                        _futures_variety(sym), read_only=True
+                    )
+                    if raw is not None and not raw.empty:
+                        quote = _sizing_quote(raw)
+                        contract_sources[sym] = quote["contract"]
+                    df = normalize_built_frame(raw)
                 else:
                     df = load_symbol(sym, market=data_market, adjust=adjust) if adjust \
                         else load_symbol(sym, market=data_market)
@@ -146,17 +182,23 @@ def run_daily(cfg: dict) -> list[dict]:
                     # 期货因子值：CM 类策略 = 合成方向分，其余 = 最新收盘价（占位栅栏）
                     "factor": _factor_value(strat, df, sig, extra),
                 }
-                # 第二步口径标注：仅 built 模式的期货记录注入（X0 模式输出零回归）
-                if data_market == "futures" and contract == "built":
-                    rec["contract"] = contract_sources.get(sym, "built")
+                rec.update(quote)
                 # 第三步 carry 标注：仅 carry 类策略的期货记录注入（A 股零回归）
                 if need_carry and "carry_status" in extra:
                     rec["carry"] = extra["carry_status"]
                 # 期货记录追加头寸换算（开几手/名义/保证金）。A 股记录不追加（零回归）。
                 # 注：record.market 是策略 type("cta"/"stock")，用 data_market 判期货
-                if data_market == "futures":
-                    rec.update(_pos_fields(cfg, sym, sig.direction, sig.target_pos,
-                                           float(df["close"].iloc[-1])))
+                if data_market == "futures" and "sizing_error" not in rec:
+                    price = (
+                        quote["sizing_price"]
+                        if quote
+                        else float(df["close"].iloc[-1])
+                    )
+                    rec.update(
+                        _pos_fields(
+                            cfg, sym, sig.direction, sig.target_pos, price
+                        )
+                    )
                 records.append(rec)
             except Exception as e:
                 records.append(_err_record(strat_name, market, sym, str(e)))
@@ -280,6 +322,12 @@ def _pos_fields(cfg: dict, sym: str, direction: str, target_pos: float,
             margin[var] = fut.get("margin", 0.1)
         cap_util = float(fut.get("risk", {}).get("capital_utilization", 0.9) or 0.9)
         w = {"long": target_pos, "short": -target_pos}.get(direction, 0.0)
+        if w and resolve_contract(cfg) == "built":
+            multiplier = mult.get(var) or default_mult
+            if not multiplier or not (
+                math.isfinite(multiplier) and multiplier > 0
+            ):
+                return {"nav": nav, "sizing_error": "缺少有效合约乘数"}
         pos = pos_size({var: w}, nav, {var: price}, mult, margin,
                        cap_util=cap_util, default_multiplier=default_mult)
         p = pos.get(var, {})
@@ -303,6 +351,7 @@ def _err_record(strat_name, market, sym, msg):
 
 
 def format_report(records: list[dict]) -> str:
+    """展示策略参考价、可用的换算报价和头寸，单列无法换算的原因。"""
     lines = []
     lines.append("=" * 60)
     lines.append(f"  每日交易信号  生成时间: {datetime.now():%Y-%m-%d %H:%M}")
@@ -319,6 +368,8 @@ def format_report(records: list[dict]) -> str:
         lines.append(f"  方向   : {d}")
         lines.append(f"  目标仓 : {r['target_pos']:.0%}")
         lines.append(f"  参考价 : {price}   (数据截至 {r['latest_date']})")
+        if quote := format_sizing_quote(r):
+            lines.append(f"  合约   : {quote}")
         # 审计 #19 修复：lots 只在 data_market=="futures" 时注入（_pos_fields 同口径）；
         # r["market"] 存的是策略 type（"cta"），判 =="futures" 恒假 → 手数算好不渲染。
         # 以 "lots" in r 作判据与注入条件逐字对齐（错误记录/A 股记录均无 lots）。
@@ -338,7 +389,12 @@ def format_report(records: list[dict]) -> str:
         lines.append(f"  原因   : {r['note']}")
 
     # 汇总可操作信号
-    actionable = [r for r in records if r["direction"] in ("long", "short", "flat")]
+    actionable = [
+        r
+        for r in records
+        if r["direction"] in ("long", "short", "flat")
+        and "sizing_error" not in r
+    ]
     lines.append("\n" + "-" * 60)
     lines.append(f"可操作信号: {len(actionable)} 条")
     for r in actionable:

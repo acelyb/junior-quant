@@ -89,6 +89,8 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 
 ## 期货回测异常
 
+先运行 `python -m unittest -v tests.futures.test_account_replay`，按[期货账户端到端验收](../../docs/code-quality.md#期货账户端到端验收)逐日核对换月、调仓费用和保证金。回测按连续权重结算，整手清单另查[合约换算价](../../docs/signals.md#期货日报和组合清单怎么看)。
+
 按[调仓数据边界](../../docs/backtest.md#调仓时能看到哪些数据)核对方向、展期输入和权重。固定一个完整测试窗，追加未来行情后复跑，逐日对照该窗的持仓、费用和净值。使用 `decorr_vol_parity` 时先截到结算日前，再取每个品种的最近 60 条收益。首次有结算价当天按[价格切换规则](../../docs/backtest.md#首次出现结算价时如何切换)核对两列报价。离线验收用 `python -m unittest tests.futures.test_futures_asof tests.futures.test_decorr_weight tests.futures.test_factor_settlement`。
 
 按[期货交易费](../../docs/backtest.md#期货交易费怎么算)核对每次调仓。用上次执行仓位和本次风控后仓位复算成交额，检查退出品种、空头和换向。单边总费率为正时，费用率应等于报表换手率的两倍乘以单边总费率。若后续仓位也变了，先查扣费后净值是否触发风控。保留历史报告，按[费用算例](../../docs/code-quality.md#期货交易费用验收)运行 `python -m unittest tests.futures.test_futures_trade_cost tests.futures.test_sizing`。
