@@ -61,6 +61,8 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 
 ## 股票开盘成交核对
 
+需要从训练一路查到收盘净值时，运行[股票模型端到端验收](../../docs/code-quality.md#股票模型端到端验收)。多股场景先对照委托和开盘后持仓，再核对[资金分配](../../docs/code-quality.md#多股账户的资金怎样核对)。分别检查止损、止盈再投资以及普通卖出的回款。
+
 固定方向组合用 `python -m unittest tests.test_portfolio_valuation tests.test_stock_rebalance_calendar` 离线复查。按[账户输出说明](../../docs/backtest.md#固定方向组合怎样记账)核对实际持仓和成交费用。目标名单中可能有未成交的买单，名单外也可能有待卖持仓。
 
 单层走步回测先对照[调仓记录](../../docs/backtest.md#一次调仓如何对账)，再按[买入预算](../../docs/backtest.md#开盘时哪些钱能买入)核对冻结仓位、可用资金和手续费。缺少收益明细时，按[缺价规则](../../docs/backtest.md#缺报价时怎样计算收益)检查昨收、今开和今收。跨日卖出受阻时按[估值算例](../../docs/code-quality.md#单层走步跨日持仓估值)复算持仓市值和现金。核对隔夜收益用昨收权重，核对交易用今开市值，核对日内收益用成交后权重。
