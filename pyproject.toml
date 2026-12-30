@@ -89,6 +89,7 @@ disallow_untyped_defs = true
 warn_unused_ignores = true
 files = [
     "jq_framework/backtest/execution.py",
+    "jq_framework/backtest/futures_walk_forward.py",
     "jq_framework/backtest/layered.py",
     "jq_framework/backtest/portfolio_runner.py",
     "jq_framework/backtest/windowing.py",

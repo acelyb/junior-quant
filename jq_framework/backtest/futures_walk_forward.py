@@ -53,7 +53,10 @@ from jq_framework.data.fetchers.fetcher_futures import (
     normalize_built_frame,
     resolve_contract,
 )
-from jq_framework.portfolio.futures_sizing import futures_trade_cost
+from jq_framework.portfolio.futures_sizing import (
+    futures_trade_cost,
+    margin_used,
+)
 from jq_framework.risk.futures_risk import FuturesRiskManager
 from jq_framework.strategies.base import StrategyBase
 
@@ -70,7 +73,8 @@ def load_config(path: str | None = None, market: str | None = None) -> dict:
     return _framework_load(path, market)
 
 
-def build_strategy(strat_cfg: dict):
+def build_strategy(strat_cfg: dict) -> tuple[StrategyBase, str]:
+    """根据配置创建策略，并返回用于识别展期数据需求的类名。"""
     module = importlib.import_module(strat_cfg["module"])
     cls = getattr(module, strat_cfg["class"])
     return cls(params=strat_cfg.get("params", {})), cls.__name__
@@ -462,6 +466,186 @@ def _vol_parity_capped_weights(raw_dirs: dict[str, float], vols: dict[str, float
     return weights
 
 
+def _carry_before(
+    carry: pd.DataFrame | None, var: str, date: pd.Timestamp
+) -> pd.DataFrame:
+    """截到结算日前。无历史也要注入空表，清除上一品种的展期信号。"""
+    if carry is None:
+        return pd.DataFrame()
+    if carry.empty:
+        return carry
+    if "date" not in carry:
+        raise ValueError(f"{var} 展期数据缺少 date 列")
+    return carry.loc[carry["date"] < date]
+
+
+def _daily_directions(
+    strat: StrategyBase,
+    history: dict[str, pd.DataFrame],
+    date: pd.Timestamp,
+    carry_map: dict[str, pd.DataFrame] | None,
+    legs: dict[str, StrategyBase],
+) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
+    """每日先更新全市场，再按品种依次调用主策略和启用的归因策略。"""
+    directions: dict[str, float] = {}
+    scores: dict[str, dict[str, float]] = {}
+    signs = {"long": 1.0, "short": -1.0}
+    if hasattr(strat, "set_universe"):
+        strat.set_universe(history)
+    for var, bars in history.items():
+        if len(bars) < 2:
+            directions[var] = 0.0
+            continue
+        if hasattr(strat, "set_active_var"):
+            strat.set_active_var(var)
+        if carry_map is not None and hasattr(strat, "inject_carry"):
+            strat.inject_carry(_carry_before(carry_map.get(var), var, date))
+        # 策略失败须向上传递，不能转为空仓信号。
+        directions[var] = signs.get(strat.on_bar(bars).direction, 0.0)
+        if legs:
+            scores[var] = {}
+            for name, leg in legs.items():
+                if hasattr(leg, "set_active_var"):
+                    leg.set_active_var(var)
+                scores[var][name] = signs.get(leg.on_bar(bars).direction, 0.0)
+    return directions, scores
+
+
+def _target_weights(
+    directions: dict[str, float],
+    method: str,
+    vols: dict[str, float],
+    budget: float,
+    roi: dict[str, pd.Series],
+    date: pd.Timestamp,
+) -> dict[str, float]:
+    """用前一交易日的波动率和结算日前的收益生成风控前目标。"""
+    if method == "decorr_vol_parity":
+        return _decorr_vol_parity_weights(
+            directions, vols, budget, roi, before=date
+        )
+    if method == "volparity_capped":
+        return _vol_parity_capped_weights(
+            directions, vols, budget, min_vol=0.05, cap=0.25
+        )
+    return _make_weights(directions, method, vols, budget, min_vol=0.05)
+
+
+def _factor_budgets(
+    method: str, vols: dict[str, float], budget: float, n_vars: int
+) -> dict[str, float]:
+    """因子在全品种上分配预算，不使用组合的方向筛选或风控缩放。"""
+    if method in ("vol_parity", "decorr_vol_parity", "volparity_capped"):
+        inverse = {var: 1.0 / max(value, 0.05) for var, value in vols.items()}
+        total = sum(inverse.values())
+        return {var: budget * (value / total) for var, value in inverse.items()}
+    return {var: budget / n_vars for var in vols}
+
+
+def _settlement_return(
+    returns: pd.Series, roll_mask: pd.Series | None, date: pd.Timestamp
+) -> float:
+    """只在当日结算中排除缺价和换月，保留策略与波动率的原始序列。"""
+    value = returns.get(date)
+    if value is None or not np.isfinite(value):
+        return 0.0
+    if roll_mask is not None and roll_mask.get(date, False):
+        return 0.0
+    return value
+
+
+class _WindowLedger:
+    """单窗的净值和逐日明细。每个窗口独立从单位净值开始。"""
+
+    def __init__(
+        self,
+        varieties: Iterable[str],
+        legs: Iterable[str],
+        gross_mode: bool,
+        benchmark_weight: float,
+    ) -> None:
+        """仅在风控需要时维护风控前目标对应的毛净值。"""
+        self.nav = 1.0
+        self.bench_nav = 1.0
+        self.benchmark_weight = benchmark_weight
+        self.gross_nav = 1.0 if gross_mode else None
+        self.factor_nav = dict.fromkeys(legs, 1.0)
+        self.contributions: dict[str, list[float]] = {v: [] for v in varieties}
+        self.weights: dict[str, list[float]] = {
+            v: [] for v in self.contributions
+        }
+        self.nav_series: list[dict] = []
+        self.bench_series: list[dict] = []
+        self.returns: list[float] = []
+        self.turnover: list[dict] = []
+        self.costs: list[dict] = []
+        self.margins: list[dict] = []
+        self.factor_log: list[dict] = []
+
+    def settle(
+        self,
+        date: pd.Timestamp,
+        returns: dict[str, float],
+        *,
+        executed: dict[str, float],
+        target: dict[str, float],
+        scores: dict[str, dict[str, float]],
+        factor_budgets: dict[str, float] | None,
+        cost: float,
+        turnover: float,
+        margin: float,
+    ) -> None:
+        """按品种累加当日收益，按账户分别复利。只有实际账户扣交易费。"""
+        portfolio_return = gross_return = benchmark_return = 0.0
+        factor_returns = dict.fromkeys(self.factor_nav, 0.0)
+        for var, value in returns.items():
+            benchmark_return += self.benchmark_weight * value
+            if factor_budgets is not None and var in scores:
+                for name, direction in scores[var].items():
+                    factor_returns[name] += (
+                        direction * factor_budgets[var] * value
+                    )
+            weight = executed.get(var, 0.0)
+            contribution = weight * value
+            portfolio_return += contribution
+            if self.gross_nav is not None:
+                gross_return += target.get(var, 0.0) * value
+            self.contributions[var].append(contribution)
+            self.weights[var].append(weight)
+
+        self.nav = self.nav * (1 + portfolio_return) * (1 - cost)
+        if self.gross_nav is not None:
+            self.gross_nav *= 1 + gross_return
+        self.bench_nav *= 1 + benchmark_return
+        self.nav_series.append({"date": date, "nav": self.nav})
+        self.bench_series.append({"date": date, "nav": self.bench_nav})
+        self.returns.append(portfolio_return)
+        self.turnover.append({"date": date, "turnover": turnover})
+        self.costs.append({"date": date, "cost": cost})
+        self.margins.append({"date": date, "margin": margin})
+        if factor_budgets is not None:
+            for name, daily_return in factor_returns.items():
+                self.factor_nav[name] *= 1 + daily_return
+            self.factor_log.append(
+                {"date": date, "nav": self.nav, **self.factor_nav}
+            )
+
+    def result(self) -> dict:
+        """按分窗拼接和绩效统计共用的字段返回本窗记录。"""
+        return {
+            "nav_series": self.nav_series,
+            "bench_series": self.bench_series,
+            "port_ret_series": self.returns,
+            "turnover_series": self.turnover,
+            "cost_series": self.costs,
+            "margin_series": self.margins,
+            "attribution": self.contributions,
+            "weights_log": self.weights,
+            "factor_attr_log": self.factor_log,
+            "nav_final": self.nav,
+        }
+
+
 def _run_date_loop(
     data: dict[str, pd.DataFrame],
     roi: dict[str, pd.Series],
@@ -481,180 +665,86 @@ def _run_date_loop(
     n_vars: int,
     roll_masks: dict[str, pd.Series | None] | None = None,
 ) -> dict:
-    """对 dates 切片跑一遍「信号→组合→风控→累积 NAV」主循环（状态全新）。
+    """对一个测试窗口按交易日生成信号、调仓和结算。
 
-    这是 run_futures_portfolio 逐日循环体的**可复用窗口化版本**：dates 是
-    任意连续日期子序列（默认=全轴），每次调用从 nav=1.0、空持仓、全新风控
-    开始跑。首日只作价格基点。时序信号 on_bar 使用结算日之前的历史行情，
-    其中包含训练段。展期数据和去相关权重的收益样本同样排除结算日及以后。
-
-    样本外分窗：对每个 test 段独立调本函数（状态互不污染），再在调用方把
-    各段 NAV 首尾拼接成「全样本外 NAV」——每段是纯 test，跨窗口不混调仓
-    状态（prev_exec_w/风控 vol 缓存都逐段重置）。
-
-    返回当窗的结算和归因记录，供分窗拼接和绩效统计使用。
-      nav_series / bench_series / port_ret_series / turnover_series /
-      cost_series / margin_series / attribution(逐品种累计贡献) /
-      weights_log / factor_attr_log(--attribution) / nav_final
+    dates 首日只作价格基点，历史行情仍包含训练期。每窗独立建仓，
+    重置风控、持仓和净值。保留 class_name 参数供原有调用方使用。
+    返回逐日账户、基准、交易明细、品种贡献和可选的因子净值。
     """
-    bars_so_far: dict[str, pd.DataFrame] = {var: df.iloc[:0].copy()
-                                            for var, df in data.items()}
     risk = FuturesRiskManager(risk_cfg)
-    # 基准 budget（组合目标总|w|）：配置 max_leverage 或默认 1.0；无 max_leverage 用 1.0
-    risk_budget = risk.max_leverage if risk.max_leverage else 1.0
+    budget = risk.max_leverage or 1.0
+    gross_mode = risk.enabled and risk.vol_nav_source == "gross"
+    legs = getattr(strat, "factor_legs", {}) if attribution else {}
+    ledger = _WindowLedger(
+        data,
+        legs,
+        gross_mode,
+        benchmark_weight=budget / n_vars if data else 0.0,
+    )
+    history: dict[str, pd.DataFrame] = {}
+    executed: dict[str, float] = {}
+    target: dict[str, float] = {}
+    factor_budgets = None
+    masks = roll_masks or {}
 
-    nav = 1.0
-    # gross 口径 challenger：未经过 vol-target 的原始目标权重收益序列。
-    # 默认 actual 时不维护，保持生产路径零额外开销。
-    gross_mode = bool(getattr(risk, "enabled", False)
-                      and getattr(risk, "vol_nav_source", "actual") == "gross")
-    gross_nav = 1.0
-    prev_gross_w: dict[str, float] = {}
-    nav_series, port_ret_series = [], []
-    # 逐品种累计贡献（result["attribution"]）。原命名 attribution 会遮蔽同名布尔参数
-    # （第四步测试抓出：遮蔽后 `if attribution:` 恒真，--attribution 开关失效——
-    # 凡带 factor_legs 的策略在 attribution=False 跑法里也逐腿 on_bar + 簿记，
-    # 白耗算力且 factor_attr_log 意外有值）。改名 var_attr，开关恢复生效。
-    var_attr = {var: [] for var in data}
-    weights_log = {var: [] for var in data}
-    turnover_series, cost_series, margin_series = [], [], []
-    prev_exec_w: dict[str, float] = {}
-    days_since_rebal = 0
-    # --attribution 虚拟净值：因子集从策略的 factor_legs 动态收集（新增因子自动出卡）
-    factor_legs = getattr(strat, "factor_legs", {})
-    factor_attr = {k: 1.0 for k in factor_legs}
-    factor_attr_log: list[dict] = []
-    factor_w_abs: dict[str, float] = {var: 0.0 for var in data}
-    bench_nav = 1.0
-    bench_series = []
+    for index in range(1, len(dates)):
+        date = dates[index]
+        for var, frame in data.items():
+            history[var] = frame[frame["date"] < date]
+        directions, scores = _daily_directions(
+            strat, history, date, carry_map if need_carry else None, legs
+        )
 
-    for t in range(1, len(dates)):
-        dt = dates[t]
-        prev_dt = dates[t - 1]
-        is_rebal = (days_since_rebal % rebalance_days == 0)
-        for var in data:
-            sub = data[var]
-            # Prices and auxiliary signals share the same cutoff.
-            mask = sub["date"] < dt
-            bars_so_far[var] = sub[mask]
-        raw_dirs: dict[str, float] = {}
-        factor_scores: dict[str, dict] = {}  # --attribution 用：每品种各因子方向分
-        # 组合级信号（如横截面动量）需先喂全品种 bars 算相对强弱（hasattr 守护，普通策略无感）
-        if hasattr(strat, "set_universe"):
-            strat.set_universe(bars_so_far)
-        for var in data:
-            bars = bars_so_far[var]
-            if len(bars) < 2:
-                raw_dirs[var] = 0.0
-                continue
-            cur = strat
-            if hasattr(cur, "set_active_var"):
-                cur.set_active_var(var)
-            # Reset even on an empty history: the strategy is shared by
-            # instruments and must not retain the previous one's signal.
-            if need_carry and hasattr(cur, "inject_carry"):
-                carry = carry_map.get(var)
-                if carry is None:
-                    carry = pd.DataFrame()
-                elif not carry.empty:
-                    if "date" not in carry:
-                        raise ValueError(f"{var} 展期数据缺少 date 列")
-                    carry = carry.loc[carry["date"] < dt]
-                cur.inject_carry(carry)
-            # 信号计算失败不能当作主动空仓，否则会改变成交和归因。
-            sig = cur.on_bar(bars)
-            raw_dirs[var] = {"long": 1.0, "short": -1.0}.get(sig.direction, 0.0)
-            if attribution and factor_legs:
-                factor_scores[var] = {}
-                for fk, leg in factor_legs.items():
-                    if hasattr(leg, "set_active_var"):
-                        leg.set_active_var(var)
-                    sig = leg.on_bar(bars)
-                    factor_scores[var][fk] = {"long": 1.0, "short": -1.0}.get(
-                        sig.direction, 0.0
-                    )
-        if is_rebal:
-            budget = risk_budget
-            vols_now = {var: (vol[var].get(prev_dt) if vol[var].get(prev_dt) else None)
-                        for var in data}
-            vols_now = {k: (v if v and np.isfinite(v) else 0.0) for k, v in vols_now.items()}
-            if weight_method == "decorr_vol_parity":
-                weights = _decorr_vol_parity_weights(
-                    raw_dirs, vols_now, budget, roi, before=dt
-                )
-            elif weight_method == "volparity_capped":
-                weights = _vol_parity_capped_weights(
-                    raw_dirs, vols_now, budget, min_vol=0.05, cap=0.25)
-            else:
-                weights = _make_weights(raw_dirs, weight_method, vols_now, budget, min_vol=0.05)
+        # 持仓和因子预算仅在调仓日更新，策略和因子方向每天更新。
+        if (index - 1) % rebalance_days == 0:
+            previous = dates[index - 1]
+            vols: dict[str, float] = {}
+            for var in data:
+                value = vol[var].get(previous)
+                vols[var] = value if value and np.isfinite(value) else 0.0
+            target = _target_weights(
+                directions, weight_method, vols, budget, roi, date
+            )
             if attribution:
-                factor_w_abs = {}
-                if weight_method in ("vol_parity", "decorr_vol_parity", "volparity_capped"):
-                    inv = {k: 1.0 / max(vols_now.get(k, 0.05), 0.05) for k in data}
-                    s = sum(inv.values())
-                    factor_w_abs = {k: budget * (inv[k] / s) for k in data}
-                else:
-                    factor_w_abs = {k: budget / n_vars for k in data}
-            w_s, margin_total = risk.apply(
-                weights, margin_ratios, nav_t=nav,
-                gross_nav_t=(gross_nav if gross_mode else None))
-            # A missing target closes the entire previous position.
-            cost = futures_trade_cost(prev_exec_w, w_s, commission, slippage)
-            allk = set(prev_exec_w) | set(w_s)
-            turnover = sum(abs(w_s.get(k, 0.0) - prev_exec_w.get(k, 0.0)) for k in allk) / 2.0
+                factor_budgets = _factor_budgets(
+                    weight_method, vols, budget, n_vars
+                )
+            prior = executed
+            executed, margin = risk.apply(
+                target,
+                margin_ratios,
+                nav_t=ledger.nav,
+                gross_nav_t=ledger.gross_nav,
+            )
+            # 旧仓和新仓的并集包含退出品种。换手率只计单边成交比例的一半。
+            cost = futures_trade_cost(prior, executed, commission, slippage)
+            turnover = (
+                sum(
+                    abs(executed.get(var, 0.0) - prior.get(var, 0.0))
+                    for var in set(prior) | set(executed)
+                )
+                / 2.0
+            )
         else:
-            w_s = dict(prev_exec_w)
-            weights = dict(prev_gross_w) if gross_mode else {}
-            margin_total = sum(abs(v) * margin_ratios.get(k, 0.0) for k, v in w_s.items())
-            cost = 0.0
-            turnover = 0.0
-        days_since_rebal += 1
-        port_ret = 0.0
-        gross_ret = 0.0
-        bench_ret = 0.0
-        factor_returns = dict.fromkeys(factor_legs, 0.0) if attribution else {}
-        for var in data:
-            # 只调整当天结算收益，保留信号与波动率计算使用的原始序列。
-            r = roi[var].get(dt)
-            roll_mask = roll_masks.get(var) if roll_masks else None
-            if r is None or not np.isfinite(r):
-                r = 0.0
-            elif roll_mask is not None and roll_mask.get(dt, False):
-                r = 0.0
-            bench_ret += (budget / n_vars) * r
-            if var in factor_scores:
-                for name, direction in factor_scores[var].items():
-                    factor_returns[name] += direction * factor_w_abs[var] * r
-            wv = w_s.get(var, 0.0)
-            port_ret += wv * r
-            if gross_mode:
-                gross_ret += weights.get(var, 0.0) * r
-            var_attr[var].append(wv * r)
-            weights_log[var].append(wv)
-        nav = nav * (1 + port_ret) * (1 - cost)
-        if gross_mode:
-            gross_nav *= (1 + gross_ret)
-        nav_series.append({"date": dt, "nav": nav})
-        port_ret_series.append(port_ret)
-        turnover_series.append({"date": dt, "turnover": turnover})
-        cost_series.append({"date": dt, "cost": cost})
-        margin_series.append({"date": dt, "margin": margin_total})
-        prev_exec_w = dict(w_s)
-        if gross_mode:
-            prev_gross_w = dict(weights)
-        if attribution:
-            # 各品种共享同一笔期初资金，每个因子每天只更新一次净值。
-            for name, daily_return in factor_returns.items():
-                factor_attr[name] *= 1 + daily_return
-            factor_attr_log.append({"date": dt, "nav": nav, **factor_attr})
-        bench_nav *= (1 + bench_ret)
-        bench_series.append({"date": dt, "nav": bench_nav})
+            margin = margin_used(executed, margin_ratios)
+            cost = turnover = 0.0
 
-    return {"nav_series": nav_series, "bench_series": bench_series,
-            "port_ret_series": port_ret_series, "turnover_series": turnover_series,
-            "cost_series": cost_series, "margin_series": margin_series,
-            "attribution": var_attr, "weights_log": weights_log,
-            "factor_attr_log": factor_attr_log, "nav_final": nav}
+        returns = {
+            var: _settlement_return(roi[var], masks.get(var), date)
+            for var in data
+        }
+        ledger.settle(
+            date,
+            returns,
+            executed=executed,
+            target=target,
+            scores=scores,
+            factor_budgets=factor_budgets,
+            cost=cost,
+            turnover=turnover,
+            margin=margin,
+        )
+    return ledger.result()
 
 
 def _splice_nav(seg_results: list[dict]) -> dict:
@@ -670,7 +760,8 @@ def _splice_nav(seg_results: list[dict]) -> dict:
         "attribution": None, "weights_log": None, "factor_attr_log": [],
         "nav_final": 1.0,
     }
-    attribution, weights_log = None, None
+    attribution: dict[str, list[float]] | None = None
+    weights_log: dict[str, list[float]] = {}
     for seg in seg_results:
         # 2026-10-14 修正过基准误乘策略累计净值的问题，会扭曲基准年化和超额。
         # 每个净值列使用自己的上段终值，保留段内原值供分窗摘要使用。
@@ -872,12 +963,13 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
     missing_rules = []
     for var in data:
         ratio = rules.get(var, {}).get("margin_ratio")
-        if (
+        valid_ratio = (
             isinstance(ratio, (float, int, np.floating, np.integer))
             and not isinstance(ratio, bool)
             and np.isfinite(ratio)
             and ratio > 0
-        ):
+        )
+        if valid_ratio:
             margin_ratios[var] = ratio / 100.0
         else:
             missing_rules.append(var)
@@ -896,10 +988,14 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
     slippage = float(cost_cfg.get("slippage", 0.0))
 
     # 对齐公共交易日轴（各品种日期并集，升序）
-    all_dates = None
-    for var, df in data.items():
-        idx = pd.Series(pd.to_datetime(df["date"]).unique())
-        all_dates = idx if all_dates is None else pd.concat([all_dates, idx]).drop_duplicates()
+    # 取数完成时已排除空品种池，首个品种提供初始日期轴。
+    calendars = (
+        pd.Series(pd.to_datetime(frame["date"]).unique())
+        for frame in data.values()
+    )
+    all_dates = next(calendars)
+    for calendar in calendars:
+        all_dates = pd.concat([all_dates, calendar]).drop_duplicates()
     dates = sorted(all_dates.tolist())
 
     roi = {var: _roi_series(data[var]) for var in data}
@@ -937,7 +1033,7 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
 
     nav_series = merged["nav_series"]
     bench_series = merged["bench_series"]
-    attribution = merged["attribution"]
+    contributions = merged["attribution"]
     weights_log = merged["weights_log"]
     turnover_series = merged["turnover_series"]
     cost_series = merged["cost_series"]
@@ -976,7 +1072,7 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
     attr_ret: dict[str, float] = {}
     attr_vol: dict[str, float] = {}
     for var in data:
-        arr = np.asarray(attribution[var], dtype=float)
+        arr: np.ndarray = np.asarray(contributions[var], dtype=float)
         attr_ret[var] = float(np.nansum(arr))
         attr_vol[var] = float(np.nanstd(arr)) * np.sqrt(252) if len(arr) > 1 else 0.0
 
@@ -989,7 +1085,7 @@ def run_futures_portfolio(cfg: dict, strat_name: str, contract: str | None = Non
             print(f"  {var:<6}{attr_ret[var]:>12.2%}{attr_vol[var]:>12.2%}")
 
     # 所有因子共用全样本统计，健康卡也直接读取这里的结果。
-    factor_stats = None
+    factor_stats: dict[str, dict] | None = None
     if attribution and factor_attr_log:
         f_df = pd.DataFrame(factor_attr_log)
         # 保留历史返回键，并覆盖策略声明的其他因子。
@@ -1035,7 +1131,8 @@ def output_paths(out_dir: Path, strategy: str) -> dict[str, Path]:
     }
 
 
-def main():
+def main() -> None:
+    """解析命令行参数并写入期货回测结果。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=None)
     parser.add_argument("--strategy", default="tsmom_cta")
