@@ -381,89 +381,122 @@ def _portfolio_holds(weights_log: dict, segments: list[dict]) -> dict:
     }
 
 
-def _vol_parity_capped_weights(raw_dirs: dict[str, float], vols: dict[str, float],
-                               budget: float, min_vol: float = 0.05,
-                               cap: float = 0.25) -> dict[str, float]:
-    """波动率平价权重 + 已知产业类别内权重份额硬封顶（旁路）。
+_CAP_TOLERANCE = 1e-12
 
-    vol_parity 算完逐品种 |w| 后（w_i ∝ 1/σ_i，归一化到总|w|=budget）：
-      1. 按 CATEGORY 把类别内 |w| 加总，除以总 |w| 得类别**份额**；
-      2. 份额超 cap 的类别按比例压缩到 cap（释放预算）；
-      3. 释放的预算按逆波动重新分给未满类别（迭代至所有类别份额 ≤ cap）。
 
-    意义：把预算从高相关簇（黑色 RB/I/JM/J，§7 自承"有效独立下注仅 3-4 个"）
-    强制搬到低相关类别腿（贵金属/有色/农产品），提升真实分散度。
-    与 decorr_vol_parity（§11.1 被否）的区别：cap 是产业知识硬约束，不做收益
-    协方差统计估计，无白化噪声腿反噬。cap 初值 0.25（5 类均分才 20%）。
+def _trim_sectors(
+    weights: dict[str, float],
+    groups: dict[str, list[str]],
+    totals: dict[str, float],
+    limit: float,
+) -> float:
+    """等比缩减每个超限板块的多空仓位，返回释放的绝对权重。"""
+    over = {
+        sector
+        for sector, total in totals.items()
+        if total > limit + _CAP_TOLERANCE
+    }
+    released = 0.0
+    for sector in over:
+        factor = limit / totals[sector]
+        for symbol in groups[sector]:
+            previous = weights[symbol]
+            weights[symbol] = previous * factor
+            released += abs(previous) - abs(weights[symbol])
+    return released
 
-    cap 限制类别占总预算的比例。按绝对权重限制时，预算变化会导致上限失真。
 
-    旁路可选：默认 weight_method 仍 vol_parity，默认绩效零回归。
+def _add_exposure(
+    weights: dict[str, float],
+    inverse: dict[str, float],
+    amount: float,
+    total: float,
+) -> None:
+    """按波动率倒数增加已有仓位的绝对权重，保持多空方向。"""
+    for symbol, value in inverse.items():
+        sign = 1 if weights[symbol] >= 0 else -1
+        weights[symbol] += sign * (amount * value / total)
+
+
+def _refill_sectors(
+    weights: dict[str, float],
+    groups: dict[str, list[str]],
+    under: list[str],
+    inverse: dict[str, float],
+    released: float,
+) -> None:
+    """先按板块分配释放的预算，再按同样的比例分给板块内各品种。"""
+    sector_totals = {
+        sector: sum(inverse[symbol] for symbol in groups[sector])
+        for sector in under
+    }
+    total = sum(sector_totals.values())
+    for sector in under:
+        amount = released * (sector_totals[sector] / total)
+        members = {symbol: inverse[symbol] for symbol in groups[sector]}
+        _add_exposure(weights, members, amount, sector_totals[sector])
+
+
+def _vol_parity_capped_weights(
+    raw_dirs: dict[str, float],
+    vols: dict[str, float],
+    budget: float,
+    min_vol: float = 0.05,
+    cap: float = 0.25,
+) -> dict[str, float]:
+    """限制各产业板块在风控前目标总敞口中的份额。
+
+    仅用于 volparity_capped。普通波动率平价仍为默认方法。
+    多空仓位按绝对值相加。若活跃板块太少，无法同时满足份额上限
+    和总预算，则优先用完预算，允许板块份额超过上限。
     """
-    active = [k for k in raw_dirs if raw_dirs[k] != 0]
-    if not active:
-        return {}
-    # 先按 vol_parity 求初始逐品种权重（带符号）
     base = _make_weights(raw_dirs, "vol_parity", vols, budget, min_vol)
     if not base:
-        return base
-    by_cat: dict[str, dict[str, float]] = {}
-    for k in active:
-        cat = CATEGORY.get(k, "其他")
-        by_cat.setdefault(cat, {})[k] = base[k]
-    cat_of = {k: c for c, d in by_cat.items() for k in d}
-    weights = {k: v for d in by_cat.values() for k, v in d.items()}
-    # 迭代压缩：类别份额（|w_c|/总|w|）超 cap 压到 cap，释放预算按逆波动补给
-    # 严格未满类别。份额口径下容量 = 类数×cap ≥ 1 恒可行，快速收敛。
+        return {}
+
+    groups: dict[str, list[str]] = {}
+    for symbol in base:
+        sector = CATEGORY.get(symbol, "其他")
+        groups.setdefault(sector, []).append(symbol)
+    # 保留按板块首次出现顺序、再按板块内品种顺序累计的历史口径。
+    weights = {
+        symbol: base[symbol] for group in groups.values() for symbol in group
+    }
+    inverse = {
+        symbol: 1.0 / max(vols.get(symbol, min_vol), min_vol)
+        for symbol in weights
+    }
+    # 回补可能使另一个板块超限。沿用原有的迭代次数和容差。
     for _ in range(10):
-        gross = sum(abs(v) for v in weights.values())
+        gross = sum(abs(value) for value in weights.values())
         if gross <= 0:
             break
-        cat_sum: dict[str, float] = {}
-        for k, w in weights.items():
-            cat = cat_of[k]
-            cat_sum[cat] = cat_sum.get(cat, 0.0) + abs(w)
-        cap_abs = cap * gross  # 份额上限换算回绝对权重（gross 守恒 = budget）
-        over = {c for c, s in cat_sum.items() if s > cap_abs + 1e-12}
-        if not over:
-            break
-        # 把超限类别压缩到 cap 份额，压缩释放的预算 delta 记下
-        released = 0.0
-        for c in over:
-            factor = cap_abs / cat_sum[c]
-            for k in by_cat[c]:
-                new = weights[k] * factor
-                released += abs(weights[k]) - abs(new)
-                weights[k] = new
+        limit = cap * gross
+        totals: dict[str, float] = {}
+        for symbol, weight in weights.items():
+            sector = CATEGORY.get(symbol, "其他")
+            totals[sector] = totals.get(sector, 0.0) + abs(weight)
+        released = _trim_sectors(weights, groups, totals, limit)
         if released <= 0:
             break
-        # 将释放预算按逆波动补给严格未满类别（保持符号）
-        under = [c for c in by_cat if cat_sum[c] < cap_abs - 1e-12]
+        under = [
+            sector
+            for sector, total in totals.items()
+            if total < limit - _CAP_TOLERANCE
+        ]
         if not under:
-            # M7 末端守恒：所有类别都触顶、无未满类别可吸收（cap < 1/类数的退化
-            # 配置）——按各类逆波动比例回补到所有类别，保持符号，使总 |w| 回到
-            # budget。守恒优先于 cap。
-            pool = [k for k in weights if abs(weights[k]) > 0]
-            invs = {k: 1.0 / max(vols.get(k, min_vol), min_vol) for k in pool}
-            tot = sum(invs.values())
-            if tot <= 0:
+            # 无板块可接收时，按逆波动率补给全部非零持仓并结束。
+            pool = {
+                symbol: inverse[symbol]
+                for symbol, weight in weights.items()
+                if abs(weight) > 0
+            }
+            total = sum(pool.values())
+            if total <= 0:
                 break
-            for k in pool:
-                weights[k] += (1 if weights[k] >= 0 else -1) * (
-                    released * invs[k] / tot)
+            _add_exposure(weights, pool, released, total)
             break
-        und_inv = {c: sum(1.0 / max(vols.get(k, min_vol), min_vol) for k in by_cat[c])
-                   for c in under}
-        tot_inv = sum(und_inv.values())
-        for c in under:
-            add = released * (und_inv[c] / tot_inv)
-            # M7 类内回补：按该类别内品种逆波动比例分配（与类别间分配同构），
-            # 而非均分——低波动品种获得更多该类预算，避免失真。
-            cat_inv = {k: 1.0 / max(vols.get(k, min_vol), min_vol) for k in by_cat[c]}
-            ctot = sum(cat_inv.values())
-            for k in by_cat[c]:
-                sign = 1 if weights[k] >= 0 else -1
-                weights[k] += sign * (add * cat_inv[k] / ctot)
+        _refill_sectors(weights, groups, under, inverse, released)
     return weights
 
 

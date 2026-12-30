@@ -89,6 +89,8 @@ QUANT_STRICT_CACHE=1 python -m jq_framework.backtest.walk_forward --config confi
 
 ## 期货回测异常
 
+使用 `volparity_capped` 时，先查[板块份额](../../docs/backtest.md#板块权重上限怎样生效)的分母和活跃板块数，再区分风控前目标与风控后持仓。按[板块算例](../../docs/code-quality.md#板块预算怎样验算)运行 `python -m unittest tests.futures.test_capped_weight tests.futures.test_sector_budget`。
+
 遇到来源、日期或导出结果不一致，先按[入口流程](../../docs/backtest.md#回测入口怎样组织数据)核对显式参数、起点过滤和交易日并集。运行 `python -m unittest -v tests.futures.test_portfolio_entry`，按[入口算例](../../docs/code-quality.md#回测入口怎样验算)检查分窗与四份 CSV。
 
 隔日调仓时，按[窗口流程](../../docs/backtest.md#每个测试窗口怎样运行)分别核对每日方向和调仓日权重。用 `python -m unittest -v tests.futures.test_window_execution` 检查非调仓日持仓、因子预算和[两条风控净值](../../docs/code-quality.md#隔日调仓时怎样验算)。
