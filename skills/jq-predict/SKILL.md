@@ -27,6 +27,10 @@ assert len(result['target']) == mf['select']['top_n']
 PY
 ```
 
+## 核对期货日报和组合清单
+
+按[期货信号说明](../../docs/signals.md#期货日报和组合清单怎么看)核对策略、日期和品种。自建连续行情下先检查主力代码与原始收盘价，再按[风控后的目标权重](../../docs/risk.md#期货如何换算成手数)复核整手保证金。遇到 X0 兜底或无法换算时先查行情和合约规则。用 `python -m unittest -v tests.futures.test_account_replay` 离线复现换月算例。
+
 ## 生成报告
 
 先核对[输入与返回字段](../../docs/data-contracts.md#3-每日组合返回哪些信息)。带旧仓时先将示例的缓冲改为整数名额，确认实际生效的分池设置。

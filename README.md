@@ -97,7 +97,7 @@ python scripts/futures_pipeline.py --help
 python scripts/futures_factor_health.py --help
 ```
 
-- [组合信号](scripts/futures_combination_signal.py) 将方向和预算换算为手数。使用示例时指定 `--strategy dual_ma_example`。
+- [组合信号](scripts/futures_combination_signal.py) 将方向和预算换算为手数。使用示例时指定 `--strategy dual_ma_example`。自建连续行情下，先看[信号价和换算价的区别](docs/signals.md#期货日报和组合清单怎么看)。无行情缓存时也可运行[期货账户离线验收](docs/code-quality.md#期货账户端到端验收)。
 - [流水线](scripts/futures_pipeline.py) 通过 `--stages` 选择数据预热、回测、健康卡和对账步骤，用 `--out-dir` 指定输出根目录。同一运行标签会复用子目录。
 - [因子健康卡](scripts/futures_factor_health.py) 用留一法、残差和尾部相关性检查各项贡献。默认套件读取 `futures.factor_health.factors`。示例中列表为空，运行时会提示并退出，已有报告保持不变。有结果时，`--read-only` 只限制行情读写，仍需用 `--out` 指定新的 CSV 路径。
 

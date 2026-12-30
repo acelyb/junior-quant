@@ -67,9 +67,33 @@ sequenceDiagram
 | `position_status`、`tradability`、`weight_status` | 风险复核、交易限制及未计算项目。缺入场价时无法还原依赖成本的止损 |
 | `model_meta`、`stale_days` | 模型分支的训练版本及其距最新行情的交易日数 |
 
-另一条入口 [run_daily](../jq_framework/signals/daily_runner.py) 逐个策略调用 `on_bar`，返回记录列表。期货允许列表缺省时放行，显式空列表则不放行任何策略。股票的空列表表示不限制。组合工具还会按策略名称选取方向。
-
 **验证入口**　[训练时间边界](../tests/test_ml_training_contract.py) · [同日多次保存](../tests/test_ml_model_store.py) · [预测日期](../tests/test_daily_portfolio_asof.py) · [持仓与权重](../tests/test_daily_portfolio_contract.py)
+
+## 期货日报和组合清单怎么看
+
+[run_daily](../jq_framework/signals/daily_runner.py) 逐个策略调用 `on_bar`，返回记录列表。期货允许列表缺省时放行，显式空列表则不放行任何策略。股票的空列表表示不限制。
+
+当 `futures.contract=built` 时，同一交易日有两种价格。策略用复权行情判断方向，手数用当日主力合约的原始收盘价估算。换月后这两个价格可能长期不同。
+
+```mermaid
+flowchart LR
+    A["按持仓量选出当日主力"] --> B["复权行情"]
+    A --> C["主力代码和原始收盘价"]
+    B --> D["策略方向和参考价"]
+    C --> E["同日同策略的日报记录"]
+    D --> E
+    E --> F["日报按单品种目标换算"]
+    E --> G["组合按策略筛选方向"]
+    B --> H["波动率平价所需的波动率"]
+    H --> G
+    G --> I["组合风控后按原始价换算"]
+```
+
+1. 先核对策略、品种和行情日期 `latest_date`。`price` 保留策略返回的参考价，可能为空。
+2. 核对主力代码 `main_contract` 和换算价 `sizing_price`。[组合清单](../scripts/futures_combination_signal.py) 复用本次日报记录的报价，按[组合目标权重换算手数](risk.md#期货如何换算成手数)。两份报告的目标权重可以不同。
+3. 若主力代码缺失、原始收盘价不是有限正数，或非零目标缺少有效合约乘数且没有可用的默认值，记录保留信号并给出 `sizing_error`，省略手数、名义和保证金。组合不把这部分权重分给其他品种，也不汇总残缺的整手保证金。
+
+若没有月合约可拼接，`contract=X0-fallback` 表示使用原始主连收盘价，行情可能含换月跳空，无法给出具体合约代码。直接配置 `X0` 时沿用原有记录格式。下单前仍需确认交易合约、实时价格和交易规则。
 
 ## 如何核对历史信号
 
